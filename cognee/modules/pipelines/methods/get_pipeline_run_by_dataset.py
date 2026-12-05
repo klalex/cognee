@@ -72,22 +72,25 @@ async def get_unterminated_pipeline_runs() -> list[PipelineRun]:
     """
     ranked = (
         select(
-            PipelineRun,
+            PipelineRun.id,
+            PipelineRun.status,
             func.row_number()
             .over(
                 partition_by=PipelineRun.pipeline_run_id,
-                order_by=PipelineRun.created_at.desc(),
+                order_by=(PipelineRun.created_at.desc(), PipelineRun.id.desc()),
             )
             .label("rn"),
         )
         .filter(PipelineRun.pipeline_name.isnot(None))
         .subquery()
     )
-    newest_per_run = aliased(PipelineRun, ranked)
-    query = select(newest_per_run).filter(
+    # Fetch payloads only for the runs recovery will inspect.
+    candidate_ids = select(ranked.c.id).where(
         ranked.c.rn == 1,
         ranked.c.status == PipelineRunStatus.DATASET_PROCESSING_STARTED,
     )
+
+    query = select(PipelineRun).where(PipelineRun.id.in_(candidate_ids))
 
     db_engine = get_relational_engine()
 

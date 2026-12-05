@@ -2,7 +2,7 @@ import enum
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from sqlalchemy import JSON, Boolean, Column, DateTime, Enum, Index, Integer, String, Uuid
+from sqlalchemy import JSON, Boolean, Column, DateTime, Enum, Index, Integer, String, Uuid, text
 
 from cognee.infrastructure.databases.relational import Base
 
@@ -53,6 +53,14 @@ class PipelineRun(Base):
         # alone: without id, OFFSET paging re-serves rows sharing a timestamp.
         # Mirrored by migration c4e8a1f6b3d7 for databases created before it.
         Index("ix_pipeline_runs_created_at_id", "created_at", "id"),
+        Index(
+            "ix_pipeline_runs_recovery_latest",
+            "pipeline_run_id",
+            text("created_at DESC"),
+            text("id DESC"),
+            postgresql_include=["status"],
+            postgresql_where=text("pipeline_name IS NOT NULL"),
+        ).ddl_if(dialect="postgresql"),
     )
 
     id = Column(Uuid, primary_key=True, default=uuid4)
