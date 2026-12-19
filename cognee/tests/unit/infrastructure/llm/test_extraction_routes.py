@@ -200,3 +200,49 @@ async def test_retry_reports_only_validation_metadata(complete, monkeypatch, raw
     assert "private-content" not in str(log.mock_calls)
     assert "sensitive-prompt" not in str(log.mock_calls)
     assert any("retry succeeded" in str(call) for call in log.info.call_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [True, False])
+async def test_extraction_sends_resolved_output_limit(complete, monkeypatch, native):
+    monkeypatch.setattr(native_adapter, "_supports_native_schema", lambda _: native)
+    complete.return_value = _response('{"nodes":["A"],"edges":[]}')
+    token = llm_config.set(
+        get_llm_context_config().model_copy(update={"llm_max_completion_tokens": 8192})
+    )
+    try:
+        await _extract("A")
+    finally:
+        llm_config.reset(token)
+    complete.assert_awaited_once()
+    assert complete.await_args.kwargs["max_tokens"] == 8192
+    assert "max_completion_tokens" not in complete.await_args.kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["max_tokens", "max_completion_tokens"])
+async def test_extraction_preserves_explicit_output_limit(complete, key):
+    complete.return_value = _response('{"nodes":["A"],"edges":[]}')
+    with pipeline_stage("extraction"):
+        await extract_content_graph("A", Graph, custom_prompt="Extract graph", **{key: 512})
+    sent = complete.await_args.kwargs
+    assert {k: sent[k] for k in ("max_tokens", "max_completion_tokens") if k in sent} == {key: 512}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [True, False])
+async def test_truncated_graph_retries_without_logging_content(complete, monkeypatch, native):
+    monkeypatch.setattr(native_adapter, "_supports_native_schema", lambda _: native)
+    truncated = _response('{"nodes":["private-content')
+    truncated.choices[0].finish_reason = "length"
+    truncated.usage = SimpleNamespace(completion_tokens=4096)
+    complete.side_effect = [truncated, _response('{"nodes":["A"],"edges":[]}')]
+    with patch.object(native_adapter, "logger") as log:
+        assert (await _extract("A")).nodes == ["A"]
+    first, second = [call.kwargs for call in complete.await_args_list]
+    assert first["model"] == "openai/extract"
+    assert second["model"] == "openai/retry"
+    assert "max_tokens" not in second
+    assert "finish_reason=length" in str(log.info.call_args_list)
+    assert "4096" in str(log.info.call_args_list)
+    assert "private-content" not in str(log.mock_calls)

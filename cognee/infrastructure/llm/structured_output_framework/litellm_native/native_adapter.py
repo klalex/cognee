@@ -121,6 +121,23 @@ def _attach_raw_response(instance: BaseModel, response) -> BaseModel:
     return instance
 
 
+def _validate_structured_response(response_model: type[BaseModel], response) -> BaseModel:
+    choice = response.choices[0]
+    raw_content = _strip_json_fence(choice.message.content or "{}")
+    try:
+        result = response_model.model_validate_json(raw_content)
+    except ValidationError:
+        if getattr(choice, "finish_reason", None) == "length":
+            # Record the provider's stop signal without logging the partial response.
+            logger.info(
+                "Structured response failed validation with finish_reason=length "
+                "completion_tokens=%s",
+                getattr(getattr(response, "usage", None), "completion_tokens", None),
+            )
+        raise
+    return _attach_raw_response(result, response)
+
+
 def _supports_native_schema(model_name: str) -> bool:
     """Whether *model_name* can enforce a Pydantic schema via ``response_format``.
 
@@ -315,8 +332,7 @@ class NativeLiteLLMAdapter:
                 **merged_kwargs,
             )
             response = cast(litellm.ModelResponse, response)
-        raw_content = _strip_json_fence(response.choices[0].message.content or "{}")
-        return _attach_raw_response(response_model.model_validate_json(raw_content), response)
+        return _validate_structured_response(response_model, response)
 
     async def _acreate_json_fallback(
         self,
@@ -370,11 +386,8 @@ class NativeLiteLLMAdapter:
                 )
                 response = cast(litellm.ModelResponse, response)
 
-            raw_content = _strip_json_fence(response.choices[0].message.content or "{}")
             try:
-                return _attach_raw_response(
-                    response_model.model_validate_json(raw_content), response
-                )
+                return _validate_structured_response(response_model, response)
             except (ValidationError, json.JSONDecodeError) as exc:
                 if validation_attempts == 1:
                     raise
@@ -479,6 +492,10 @@ class NativeLiteLLMAdapter:
     ) -> BaseModel:
         """Make one extraction attempt when the gateway routes retries to another model."""
         options = {**self.llm_args, **kwargs, **self._primary_auth_kwargs(), "num_retries": 0}
+        # A proxy's default output budget can cut off the graph mid-JSON.
+        # Use the ceiling resolved for this model unless the caller set one.
+        if "max_tokens" not in options and "max_completion_tokens" not in options:
+            options["max_tokens"] = self.max_completion_tokens
         if _supports_native_schema(self.model):
             complete = self._acreate_schema_native
         else:
