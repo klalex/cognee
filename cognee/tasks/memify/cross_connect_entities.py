@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.infrastructure.databases.vector import get_vector_engine
 from cognee.infrastructure.llm import LLMGateway
+from cognee.infrastructure.llm.pipeline_stage import pipeline_stage
 from cognee.modules.graph.utils.entity_scoring import (
     compute_idf_from_counts,
     weighted_jaccard,
@@ -196,11 +197,12 @@ async def _infer_relation(
     source_props: dict[str, Any], target_props: dict[str, Any]
 ) -> InferredRelation:
     try:
-        return await LLMGateway.acreate_structured_output(
-            text_input=_describe_pair(source_props, target_props),
-            system_prompt=RELATION_INFERENCE_SYSTEM_PROMPT,
-            response_model=InferredRelation,
-        )
+        with pipeline_stage("extraction"):
+            return await LLMGateway.acreate_structured_output(
+                text_input=_describe_pair(source_props, target_props),
+                system_prompt=RELATION_INFERENCE_SYSTEM_PROMPT,
+                response_model=InferredRelation,
+            )
     except Exception as error:
         logger.warning("Relation inference failed: %s", error, exc_info=True)
         return InferredRelation(related=False, relationship_name="", confidence=0.0)

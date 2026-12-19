@@ -1,6 +1,7 @@
 import asyncio
 
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
+from cognee.infrastructure.llm.pipeline_stage import pipeline_stage
 from cognee.modules.engine.models import EntityType
 from cognee.modules.engine.models.Entity import Entity
 
@@ -54,12 +55,13 @@ def build_entity_type_prompt(
 async def query_type_LLM(
     text_input, system_prompt, max_completion_tokens: int = PARAGRAPH_MAX_COMPLETION_TOKENS
 ):
-    return await LLMGateway.acreate_structured_output(
-        text_input=text_input,
-        system_prompt=system_prompt,
-        response_model=NodeDescription,
-        max_completion_tokens=max_completion_tokens,
-    )
+    with pipeline_stage("summarization"):
+        return await LLMGateway.acreate_structured_output(
+            text_input=text_input,
+            system_prompt=system_prompt,
+            response_model=NodeDescription,
+            max_completion_tokens=max_completion_tokens,
+        )
 
 
 def batch_members(members: list[Entity], batch_size: int) -> list[list[Entity]]:
@@ -91,12 +93,13 @@ def build_type_merge_prompt(
 async def query_type_merge_LLM(
     text_input, merge_system_prompt, max_completion_tokens: int = PARAGRAPH_MAX_COMPLETION_TOKENS
 ):
-    return await LLMGateway.acreate_structured_output(
-        text_input=text_input,
-        system_prompt=merge_system_prompt,
-        response_model=NodeDescription,
-        max_completion_tokens=max_completion_tokens,
-    )
+    with pipeline_stage("summarization"):
+        return await LLMGateway.acreate_structured_output(
+            text_input=text_input,
+            system_prompt=merge_system_prompt,
+            response_model=NodeDescription,
+            max_completion_tokens=max_completion_tokens,
+        )
 
 
 def build_is_a_only_prompt(
@@ -123,12 +126,13 @@ async def query_is_a_only_LLM(
     member_count: int,
     tokens_per_is_a_line: int = TOKENS_PER_IS_A_LINE,
 ):
-    return await LLMGateway.acreate_structured_output(
-        text_input=text_input,
-        system_prompt=is_a_system_prompt,
-        response_model=EntityIsATexts,
-        max_completion_tokens=member_count * tokens_per_is_a_line + REASONING_HEADROOM_TOKENS,
-    )
+    with pipeline_stage("summarization"):
+        return await LLMGateway.acreate_structured_output(
+            text_input=text_input,
+            system_prompt=is_a_system_prompt,
+            response_model=EntityIsATexts,
+            max_completion_tokens=member_count * tokens_per_is_a_line + REASONING_HEADROOM_TOKENS,
+        )
 
 
 async def generate_type_summary(

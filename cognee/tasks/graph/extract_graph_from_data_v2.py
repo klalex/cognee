@@ -1,5 +1,6 @@
 import asyncio
 
+from cognee.infrastructure.llm.pipeline_stage import pipeline_stage
 from cognee.modules.chunking.models.DocumentChunk import DocumentChunk
 from cognee.modules.ontology.base_ontology_resolver import BaseOntologyResolver
 from cognee.modules.pipelines.tasks.task import task_summary
@@ -36,25 +37,26 @@ async def extract_graph_from_data(
     Returns:
         List of updated DocumentChunk objects with extracted graph data
     """
-    chunk_nodes = await asyncio.gather(
-        *[extract_nodes(chunk.text, n_rounds) for chunk in data_chunks]
-    )
+    with pipeline_stage("extraction"):
+        chunk_nodes = await asyncio.gather(
+            *[extract_nodes(chunk.text, n_rounds) for chunk in data_chunks]
+        )
 
-    chunk_results = await asyncio.gather(
-        *[
-            extract_content_nodes_and_relationship_names(chunk.text, nodes, n_rounds)
-            for chunk, nodes in zip(data_chunks, chunk_nodes)
-        ]
-    )
+        chunk_results = await asyncio.gather(
+            *[
+                extract_content_nodes_and_relationship_names(chunk.text, nodes, n_rounds)
+                for chunk, nodes in zip(data_chunks, chunk_nodes)
+            ]
+        )
 
-    updated_nodes, relationships = zip(*chunk_results)
+        updated_nodes, relationships = zip(*chunk_results)
 
-    chunk_graphs = await asyncio.gather(
-        *[
-            extract_edge_triplets(chunk.text, nodes, rels, n_rounds)
-            for chunk, nodes, rels in zip(data_chunks, updated_nodes, relationships)
-        ]
-    )
+        chunk_graphs = await asyncio.gather(
+            *[
+                extract_edge_triplets(chunk.text, nodes, rels, n_rounds)
+                for chunk, nodes, rels in zip(data_chunks, updated_nodes, relationships)
+            ]
+        )
 
     return await integrate_chunk_graphs(
         data_chunks=data_chunks,

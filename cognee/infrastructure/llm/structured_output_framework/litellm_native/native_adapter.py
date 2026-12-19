@@ -327,6 +327,7 @@ class NativeLiteLLMAdapter:
         api_key: str | None,
         endpoint: str | None,
         api_version: str | None,
+        validation_attempts: int = _MAX_VALIDATION_RETRIES,
         **merged_kwargs: Any,
     ) -> BaseModel:
         """Ask for a JSON object with the schema injected into the prompt.
@@ -343,7 +344,7 @@ class NativeLiteLLMAdapter:
         )
 
         last_error: Exception | None = None
-        for attempt in range(_MAX_VALIDATION_RETRIES):
+        for attempt in range(validation_attempts):
             user_content = text_input
             if last_error is not None:
                 user_content = (
@@ -374,11 +375,13 @@ class NativeLiteLLMAdapter:
                     response_model.model_validate_json(raw_content), response
                 )
             except (ValidationError, json.JSONDecodeError) as exc:
+                if validation_attempts == 1:
+                    raise
                 last_error = exc
                 logger.warning(
                     "litellm_native validation retry %s/%s: %s",
                     attempt + 1,
-                    _MAX_VALIDATION_RETRIES,
+                    validation_attempts,
                     exc,
                 )
 
@@ -468,6 +471,30 @@ class NativeLiteLLMAdapter:
             api_version=api_version,
             **merged_kwargs,
         )
+
+    @observe(as_type="generation")
+    async def acreate_extraction_attempt(
+        self, text_input: str, system_prompt: str, response_model: type[BaseModel], **kwargs: Any
+    ) -> BaseModel:
+        """Make one extraction attempt when the gateway routes retries to another model."""
+        options = {**self.llm_args, **kwargs, **self._primary_auth_kwargs(), "num_retries": 0}
+        if _supports_native_schema(self.model):
+            complete = self._acreate_schema_native
+        else:
+            complete = self._acreate_json_fallback
+            options["validation_attempts"] = 1
+        result = await complete(
+            text_input,
+            system_prompt,
+            response_model,
+            model=self.model,
+            api_key=self.api_key,
+            endpoint=self.endpoint,
+            api_version=self.api_version,
+            **options,
+        )
+        _enrich_llm_span(self.model, self.name)
+        return result
 
     @observe(as_type="generation")
     @retry(

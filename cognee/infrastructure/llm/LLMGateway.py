@@ -12,7 +12,7 @@ from cognee.infrastructure.llm.config import (
     resolve_structured_output_framework,
 )
 from cognee.infrastructure.llm.exceptions import raise_if_budget_exhausted
-from cognee.infrastructure.llm.retry_config import raise_if_quota_error
+from cognee.infrastructure.llm.retry_config import raise_if_quota_error, should_retry_llm_exception
 from cognee.infrastructure.llm.types import TranscriptionReturnType
 from cognee.modules.observability.llm_calls import capture_enabled, capture_llm_call
 from cognee.shared.logging_utils import get_logger
@@ -173,6 +173,35 @@ async def _fail_fast_on_quota(coro: Coroutine) -> T:
 logger = get_logger("LLMGateway")
 
 
+async def _retry_extraction(
+    primary: Coroutine[Any, Any, T],
+    text_input: str,
+    system_prompt: str,
+    response_model: type[T],
+    kwargs: dict[str, Any],
+) -> T:
+    """Route a failed chunk independently, keeping model usage and capture per attempt."""
+    try:
+        return await primary
+    except Exception as error:
+        from litellm.exceptions import ContentPolicyViolationError, PermissionDeniedError
+
+        if isinstance(
+            error, (ContentPolicyViolationError, PermissionDeniedError)
+        ) or not should_retry_llm_exception(error):
+            raise
+        logger.warning(
+            "Retrying graph extraction on the configured retry model (%s)", type(error).__name__
+        )
+
+    from cognee.infrastructure.llm.pipeline_stage import pipeline_stage
+
+    with pipeline_stage("extraction_retry"):
+        return await LLMGateway.acreate_structured_output(
+            text_input, system_prompt, response_model, **kwargs
+        )
+
+
 class LLMGateway:
     """Single entry point for cognee's LLM calls: structured output, audio and image.
 
@@ -244,7 +273,9 @@ class LLMGateway:
             InstructorNotInstalledError: ``instructor`` framework selected without
                 the ``instructor`` extra.
         """
+        original_input = text_input
         text_input = _inject_agent_memory(text_input)
+        retry_extraction = False
         llm_config = get_llm_config()
         framework = resolve_structured_output_framework(llm_config)
         if framework == "baml":
@@ -258,12 +289,23 @@ class LLMGateway:
                 response_model=response_model,
             )
         elif framework == "litellm_native":
+            from cognee.context_global_variables import current_pipeline_stage
             from cognee.infrastructure.llm.structured_output_framework.litellm_native.get_native_client import (
                 get_native_client,
             )
 
             llm_client = get_native_client()
-            inner = llm_client.acreate_structured_output(
+            retry_extraction = (
+                current_pipeline_stage.get() == "extraction"
+                and response_model is not str
+                and bool(get_llm_context_config().llm_extraction_retry_model)
+            )
+            complete = (
+                llm_client.acreate_extraction_attempt
+                if retry_extraction
+                else llm_client.acreate_structured_output
+            )
+            inner = complete(
                 text_input=text_input,
                 system_prompt=system_prompt,
                 response_model=response_model,
@@ -284,13 +326,16 @@ class LLMGateway:
 
         # Wrap so usage is recorded against any active session tracker.
         # No-op when no tracker is installed.
-        return _capture_llm_call_after(
+        primary = _capture_llm_call_after(
             _fail_fast_on_quota(_record_session_usage_after(inner, text_input=text_input)),
             text_input=text_input,
             system_prompt=system_prompt,
             response_model=response_model,
             framework=framework,
         )
+        if retry_extraction:
+            return _retry_extraction(primary, original_input, system_prompt, response_model, kwargs)
+        return primary
 
     @staticmethod
     def supports_answer_streaming() -> bool:

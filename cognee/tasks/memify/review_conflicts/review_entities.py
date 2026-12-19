@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator, Iterator
 
 from cognee.infrastructure.llm.exceptions import LLMPaymentRequiredError
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
+from cognee.infrastructure.llm.pipeline_stage import pipeline_stage
 from cognee.infrastructure.llm.prompts import render_prompt
 from cognee.infrastructure.llm.utils import get_llm_token_ceiling, get_llm_tokenizer
 from cognee.shared.logging_utils import get_logger
@@ -134,11 +135,12 @@ def _plan_calls(
 
 async def _ask_llm(prompt: ReviewPrompt, system_prompt: str) -> ReviewResponse:
     """Send one prompt; the response comes back parsed, not yet accepted."""
-    response = await LLMGateway.acreate_structured_output(
-        text_input=prompt.text,
-        system_prompt=system_prompt,
-        response_model=ReviewResponse,
-    )
+    with pipeline_stage("conflict"):
+        response = await LLMGateway.acreate_structured_output(
+            text_input=prompt.text,
+            system_prompt=system_prompt,
+            response_model=ReviewResponse,
+        )
     return ReviewResponse.model_validate(response)
 
 

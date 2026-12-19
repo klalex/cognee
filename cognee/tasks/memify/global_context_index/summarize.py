@@ -4,6 +4,7 @@ import asyncio
 from uuid import UUID
 
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
+from cognee.infrastructure.llm.pipeline_stage import pipeline_stage
 from cognee.infrastructure.llm.prompts import read_query_prompt
 from cognee.tasks.summarization.models import GlobalContextSummary
 
@@ -16,11 +17,12 @@ async def summarize_with_prompt(children: list[SummaryNode], prompt_file: str) -
         f"Input {index + 1}:\n{child.text}" for index, child in enumerate(children)
     )
     system_prompt = read_query_prompt(prompt_file) or ""
-    result = await LLMGateway.acreate_structured_output(
-        child_summaries,
-        system_prompt,
-        GlobalContextSummaryContent,
-    )
+    with pipeline_stage("summarization"):
+        result = await LLMGateway.acreate_structured_output(
+            child_summaries,
+            system_prompt,
+            GlobalContextSummaryContent,
+        )
     return result.summary
 
 

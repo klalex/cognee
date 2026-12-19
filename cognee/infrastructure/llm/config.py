@@ -11,7 +11,7 @@ except ImportError:
     ClientRegistry = None
 
 # Module-level constant (not a class attribute, to avoid pydantic field detection).
-_STAGE_NAMES = {"extraction", "summarization", "query"}
+_STAGE_NAMES = {"extraction", "extraction_retry", "summarization", "conflict", "query"}
 
 
 # Providers cognee can dispatch to. Duplicated from the ``LLMProvider`` enum
@@ -113,6 +113,8 @@ class LLMConfig(BaseSettings):
     llm_api_version: str | None = None
 
     # Per-stage model routing (optional). Empty means fall back to the base llm_* values.
+    llm_conflict_model: str = ""
+    llm_extraction_retry_model: str = ""
     llm_extraction_model: str = ""
     llm_extraction_provider: str = ""
     llm_extraction_endpoint: str = ""

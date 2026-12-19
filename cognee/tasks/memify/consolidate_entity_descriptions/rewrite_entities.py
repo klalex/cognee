@@ -6,6 +6,7 @@ from uuid import UUID
 from cognee.infrastructure.engine.models.DataPoint import DataPoint
 from cognee.infrastructure.engine.models.Edge import Edge
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
+from cognee.infrastructure.llm.pipeline_stage import pipeline_stage
 from cognee.infrastructure.llm.prompts import render_prompt
 from cognee.modules.engine.models import EntityType
 from cognee.modules.engine.models.Entity import Entity
@@ -124,12 +125,13 @@ def build_node_neighborhood_prompt(
 async def query_LLM(
     text_input, system_prompt, max_completion_tokens: int = PARAGRAPH_MAX_COMPLETION_TOKENS
 ):
-    return await LLMGateway.acreate_structured_output(
-        text_input=text_input,
-        system_prompt=system_prompt,  # no format()
-        response_model=NodeDescription,
-        max_completion_tokens=max_completion_tokens,
-    )
+    with pipeline_stage("summarization"):
+        return await LLMGateway.acreate_structured_output(
+            text_input=text_input,
+            system_prompt=system_prompt,  # no format()
+            response_model=NodeDescription,
+            max_completion_tokens=max_completion_tokens,
+        )
 
 
 def build_entity_type(entity_type_node):

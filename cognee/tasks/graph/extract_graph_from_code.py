@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel
 
 from cognee.infrastructure.llm.extraction import extract_content_graph
+from cognee.infrastructure.llm.pipeline_stage import pipeline_stage
 from cognee.modules.chunking.models.DocumentChunk import DocumentChunk
 from cognee.tasks.storage import add_data_points
 
@@ -24,9 +25,10 @@ async def extract_graph_from_code(
         graph_model: Pydantic model defining the graph schema.
         ctx: Pipeline runtime context for provenance tracking.
     """
-    chunk_graphs = await asyncio.gather(
-        *[extract_content_graph(chunk.text, graph_model) for chunk in data_chunks]
-    )
+    with pipeline_stage("extraction"):
+        chunk_graphs = await asyncio.gather(
+            *[extract_content_graph(chunk.text, graph_model) for chunk in data_chunks]
+        )
 
     for chunk_index, _ in enumerate(data_chunks):
         chunk_graph = chunk_graphs[chunk_index]
