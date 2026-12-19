@@ -1,7 +1,6 @@
-import io
 from pathlib import Path
-from tempfile import SpooledTemporaryFile
 from typing import BinaryIO
+from zipfile import BadZipFile, ZipFile
 
 import filetype
 from filetype.types.base import Type
@@ -26,7 +25,27 @@ class FileTypeException(Exception):
         self.message = message
 
 
-def guess_file_type(file: BinaryIO, name: str | None = None) -> filetype.Type:
+def _is_docx_package(file: str | Path | BinaryIO) -> bool:
+    """Check the ZIP directory without extracting any document content."""
+    position = None
+    if not isinstance(file, (str, Path)):
+        if not file.seekable():
+            return False
+        position = file.tell()
+
+    try:
+        with ZipFile(file) as archive:
+            return {"[Content_Types].xml", "_rels/.rels", "word/document.xml"}.issubset(
+                archive.namelist()
+            )
+    except BadZipFile:
+        return False
+    finally:
+        if position is not None:
+            file.seek(position)
+
+
+def guess_file_type(file: str | Path | BinaryIO, name: str | None = None) -> filetype.Type:
     """
     Guess the file type from the given binary file stream.
 
@@ -36,7 +55,7 @@ def guess_file_type(file: BinaryIO, name: str | None = None) -> filetype.Type:
     Parameters:
     -----------
 
-        - file (BinaryIO): A binary file stream to analyze for determining the file type.
+        - file (str | Path | BinaryIO): A file path or binary stream to analyze.
 
     Returns:
     --------
@@ -47,7 +66,7 @@ def guess_file_type(file: BinaryIO, name: str | None = None) -> filetype.Type:
     # Note: If file has .txt or .text extension, consider it a plain text file as filetype.guess may not detect it properly
     # as it contains no magic number encoding
     ext = None
-    if isinstance(file, str):
+    if isinstance(file, (str, Path)):
         ext = Path(file).suffix
     elif name is not None:
         ext = Path(name).suffix
@@ -80,6 +99,15 @@ def guess_file_type(file: BinaryIO, name: str | None = None) -> filetype.Type:
         return Type("application/yaml", "yaml")
 
     file_type = filetype.guess(file)
+
+    # filetype only inspects the first few ZIP entries. Some DOCX producers
+    # place the Word parts later in the archive, beyond its signature window.
+    if file_type is not None and file_type.mime == "application/zip":
+        stream_name = getattr(file, "name", None)
+        if ext is None and isinstance(stream_name, str):
+            ext = Path(stream_name).suffix.lower()
+        if ext == ".docx" and _is_docx_package(file):
+            return filetype.get_type(ext="docx")
 
     # If file type could not be determined consider it a plain text file as they don't have magic number encoding
     if file_type is None:

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from zipfile import ZipFile
 
 REPO_ROOT = Path(__file__).resolve().parents[5]
 
@@ -58,7 +59,10 @@ def test_importing_loaders_does_not_import_unstructured_or_magic():
 def test_loader_registers_and_imports_unstructured_only_on_load(tmp_path):
     _write_unstructured_stub(tmp_path)
     document = tmp_path / "sample.docx"
-    document.write_bytes(b"not really a docx")
+    with ZipFile(document, "w") as archive:
+        archive.writestr("[Content_Types].xml", " " * 9000)
+        archive.writestr("_rels/.rels", "")
+        archive.writestr("word/document.xml", "")
     result = _run(
         f"""
         import asyncio, sys
@@ -66,8 +70,12 @@ def test_loader_registers_and_imports_unstructured_only_on_load(tmp_path):
         assert "unstructured_loader" in supported_loaders, sorted(supported_loaders)
         assert "unstructured.partition.auto" not in sys.modules
 
-        loader = supported_loaders["unstructured_loader"]()
-        text = asyncio.run(loader.load({str(document)!r}, persist=False))
+        from cognee.infrastructure.loaders.LoaderEngine import LoaderEngine
+        engine = LoaderEngine()
+        assert "cognee[docs]" in engine._no_loader_message("sample.docx")
+        engine.register_loader(supported_loaders["unstructured_loader"]())
+        assert "not installed" not in engine._no_loader_message("sample.docx")
+        text = asyncio.run(engine.load_file({str(document)!r}, persist=False))
         assert text == "first element\\n\\nsecond element", repr(text)
         assert "unstructured.partition.auto" in sys.modules
         """,

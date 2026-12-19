@@ -1,7 +1,5 @@
 from typing import Any
 
-import filetype
-
 from cognee.infrastructure.files.utils.guess_file_type import guess_file_type
 from cognee.shared.logging_utils import get_logger
 
@@ -95,7 +93,7 @@ class LoaderEngine:
         """
         from pathlib import Path
 
-        file_info = guess_file_type(file_path)  # ty:ignore[invalid-argument-type]
+        file_info = guess_file_type(file_path)
 
         path_extension = Path(file_path).suffix.lstrip(".")
 
@@ -203,10 +201,15 @@ class LoaderEngine:
         message += "."
 
         extra = self._OPTIONAL_FORMAT_EXTRAS.get(ext)
-        if extra:
+        if ext in self._extension_map:
+            message += (
+                f" A loader is registered for '.{ext}', but none accepted the detected file type."
+                " Check that the file contents match the extension."
+            )
+        elif extra:
             message += (
                 f" '.{ext}' files need an optional document loader that is not installed. "
-                f"Install it with `pip install cognee[{extra}]` (or `cognee[unstructured]`) and retry."
+                f"Install it with `pip install cognee[{extra}]` (or `cognee[docs]`) and retry."
             )
 
         message += f" Supported extensions: {supported}."

@@ -10,6 +10,7 @@ survived). PDFs and other magic-number formats are unaffected either way.
 """
 
 import io
+from zipfile import ZipFile
 
 import pytest
 
@@ -41,3 +42,33 @@ def test_extension_detection_is_case_insensitive(name, expected_mime, expected_e
 def test_uppercase_txt_is_still_plain_text():
     file_type = guess_file_type(io.BytesIO(b"just some text"), name="README.TXT")
     assert file_type.mime == "text/plain"
+
+
+def test_docx_stream_with_late_word_part_preserves_position(tmp_path):
+    path = tmp_path / "report.DOCX"
+    with ZipFile(path, "w") as archive:
+        archive.writestr("[Content_Types].xml", " " * 9000)
+        archive.writestr("_rels/.rels", "")
+        archive.writestr("word/document.xml", "")
+
+    with path.open("rb") as stream:
+        stream.seek(3)
+        assert guess_file_type(stream).extension == "docx"
+        assert stream.tell() == 3
+
+    stream = io.BytesIO(path.read_bytes())
+    assert guess_file_type(stream, name=path.name).extension == "docx"
+
+
+@pytest.mark.parametrize("truncate", [False, True])
+def test_non_word_or_truncated_zip_is_not_docx(truncate):
+    stream = io.BytesIO()
+    with ZipFile(stream, "w") as archive:
+        archive.writestr("[Content_Types].xml", "")
+        archive.writestr("_rels/.rels", "")
+        archive.writestr("other.xml", "")
+    if truncate:
+        stream.truncate(stream.tell() - 22)
+    stream.seek(0)
+    assert guess_file_type(stream, name="report.docx").mime == "application/zip"
+    assert stream.tell() == 0
