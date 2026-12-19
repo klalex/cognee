@@ -115,6 +115,29 @@ async def test_graph_reader_uses_logical_topology_and_preserves_properties(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("marker_only", [False, True])
+async def test_graph_reader_excludes_dataset_marker_and_its_edges(marker_only):
+    marker = "dataset_root"
+    nodes = [[marker, {"id": marker}]]
+    edges = []
+    if not marker_only:
+        nodes.extend([["a", {"id": "a"}], ["b", {"id": "b", "type": "Entity"}]])
+        edges.extend(
+            [
+                [marker, "a", "internal", {}],
+                ["b", marker, "internal", {}],
+                ["a", "b", "mentions", {}],
+            ]
+        )
+
+    adapter = SimpleNamespace(query=AsyncMock(side_effect=[nodes, edges]))
+    visible_nodes, visible_edges = await compat._get_graph_data(adapter)
+
+    assert [node[0] for node in visible_nodes] == ([] if marker_only else ["a", "b"])
+    assert [edge[:3] for edge in visible_edges] == ([] if marker_only else [("a", "b", "mentions")])
+
+
+@pytest.mark.asyncio
 async def test_graph_reader_empty_graph():
     adapter = SimpleNamespace(query=AsyncMock(side_effect=[[], []]))
     assert await compat._get_graph_data(adapter) == ([], [])

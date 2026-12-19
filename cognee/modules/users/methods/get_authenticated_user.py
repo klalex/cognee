@@ -1,11 +1,13 @@
 import os
 
 from fastapi import Depends, HTTPException, Request
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognee.modules.observability.tracing import bind_trace_owner
 from cognee.shared.logging_utils import get_logger
 
 from ..get_fastapi_users import get_fastapi_users
+from ..get_user_db import get_async_session
 from ..models import User
 from .get_default_user import get_default_user
 from .get_user import get_user
@@ -82,8 +84,19 @@ fastapi_users = get_fastapi_users()
 _auth_dependency = fastapi_users.current_user(active=True, optional=not REQUIRE_AUTHENTICATION)
 
 
-async def get_authenticated_user(
+async def _authenticate_request(
     user: User | None = Depends(_auth_dependency),
+    session: AsyncSession = Depends(get_async_session),
+) -> User | None:
+    # FastAPI shares this dependency with FastAPI Users' get_user_db. Release
+    # the JWT lookup transaction before get_user acquires another connection.
+    # Otherwise simultaneous requests can each hold one while waiting for one.
+    await session.close()
+    return user
+
+
+async def get_authenticated_user(
+    user: User | None = Depends(_authenticate_request),
     # FastAPI injects the request; the None default keeps direct callers
     # working. ``Request | None`` would not be injected, hence the ignore.
     request: Request = None,  # type: ignore[assignment]
@@ -106,8 +119,8 @@ async def get_authenticated_user(
                 status_code=500, detail=f"Failed to create default user: {e!s}"
             ) from e
     else:
-        # FastAPI Users returns a session-bound instance without eager-loaded
-        # relationships. Re-fetch so callers (including background tasks that
+        # The authenticated user is detached. Re-fetch with eager-loaded
+        # relationships so callers (including background tasks that
         # outlive the request) can access user.tenants / user.roles without
         # DetachedInstanceError.
         user = await get_user(user.id)

@@ -5,6 +5,10 @@ from __future__ import annotations
 import inspect
 from typing import Callable
 
+# FalkorDatasetDatabaseHandler creates this reserved node to keep an empty
+# graph addressable. It has no application UUID and is never part of the data.
+_DATASET_MARKER_ID = "dataset_root"
+
 _PROVENANCE_KWARGS_PATCHED = False
 _FILTERED_GRAPH_DATA_PATCHED = False
 _RETRIEVE_PATCHED = False
@@ -28,12 +32,18 @@ def patch_falkor_adapter_graph_data() -> None:
 
 async def _get_graph_data(self):
     result = await self.query("MATCH (n) RETURN n.id, properties(n)")
-    nodes = [(row[0], row[1]) for row in getattr(result, "result_set", result)]
+    nodes = [
+        (row[0], row[1])
+        for row in getattr(result, "result_set", result)
+        if row[0] != _DATASET_MARKER_ID
+    ]
     result = await self.query("MATCH (n)-[r]->(m) RETURN n.id, m.id, TYPE(r), properties(r)")
     edges = []
     for source_id, target_id, relationship_type, properties in getattr(
         result, "result_set", result
     ):
+        if source_id == _DATASET_MARKER_ID or target_id == _DATASET_MARKER_ID:
+            continue
         properties = dict(properties or {})
         # Stored names may differ from the sanitized Cypher relationship type.
         relationship_name = properties.get("relationship_name") or relationship_type
