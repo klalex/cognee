@@ -88,6 +88,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     done; \
     uv sync "$@" --extra debug --extra api --extra postgres --extra neo4j --extra falkor --extra tracing --extra monitoring --extra llama-index --extra aws --extra dlt --extra ollama --extra mistral --extra groq --extra anthropic --extra instructor --frozen --no-dev --no-editable
 
+# Let Unstructured install and verify its pinned spaCy model at build time.
+# Document workers must be able to partition Word files without network access.
+RUN case " ${COGNEE_EXTRAS} " in *" docs "*) \
+        /app/.venv/bin/python -c "from unstructured.nlp.tokenize import sent_tokenize; sent_tokenize('Synthetic document.')" ;; \
+    esac
+
 # GLiNER (CPU torch + gliner2) adds ~1GB and routinely exhausts GitHub Actions
 # disk during the final ``COPY --chown`` of /app. Off by default — enable with
 # ``--build-arg INSTALL_GLINER=true`` when you want keyless extraction baked in.
@@ -119,6 +125,15 @@ RUN apt-get update && apt-get install -y \
     ca-certificates \
     pandoc \
     && rm -rf /var/lib/apt/lists/*
+
+# Unstructured converts legacy Word files to DOCX with soffice at runtime.
+# Only images built with the docs extra need the headless Writer filters.
+ARG COGNEE_EXTRAS=""
+RUN case " ${COGNEE_EXTRAS} " in *" docs "*) \
+        apt-get update && apt-get install -y --no-install-recommends libreoffice-writer-nogui \
+        && soffice --version \
+        && rm -rf /var/lib/apt/lists/* ;; \
+    esac
 
 WORKDIR /app
 
