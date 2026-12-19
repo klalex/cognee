@@ -19,7 +19,7 @@ _HAS_COLLECTION_PATCHED = False
 
 
 def patch_falkor_adapter_graph_data() -> None:
-    """Read logical endpoints from topology, not optional relationship properties.
+    """Read graph topology and delete directed links by their logical identities.
 
     The community adapter's edge writer permits empty properties, but its
     reader requires source_node_id/target_node_id. Existing graphs therefore
@@ -30,7 +30,38 @@ def patch_falkor_adapter_graph_data() -> None:
     except ImportError:
         return
 
+    from cognee.infrastructure.databases.graph.graph_db_interface import GraphDBInterface
+
     FalkorDBAdapter.get_graph_data = _get_graph_data
+    if (
+        getattr(FalkorDBAdapter, "delete_edge_triples", None)
+        is GraphDBInterface.delete_edge_triples
+    ):
+        FalkorDBAdapter.delete_edge_triples = _delete_edge_triples
+
+
+async def _delete_edge_triples(self, edges) -> None:
+    """Remove exact directed links when conflict review replaces values and citations."""
+    if not edges:
+        return
+    # The adapter sanitizes Cypher types, but stores the original name on
+    # the edge. As in _get_graph_data, only older edges may lack that name.
+    await self.query(
+        "UNWIND $edges AS e "
+        "MATCH (s {id: e.src})-[r]->(t {id: e.dst}) "
+        "WHERE coalesce(r.relationship_name, type(r)) = e.rel "
+        "DELETE r",
+        {
+            "edges": [
+                {
+                    "src": str(edge.source_id),
+                    "dst": str(edge.target_id),
+                    "rel": edge.relationship_name,
+                }
+                for edge in dict.fromkeys(edges)
+            ]
+        },
+    )
 
 
 async def _get_graph_data(self):

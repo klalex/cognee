@@ -404,3 +404,59 @@ async def test_delete_collection_preserves_graph_nodes_and_handles_missing_index
     assert "REMOVE n.name_vector" in vector_adapter.query.await_args.args[0]
     with pytest.raises(ValueError, match="collection"):
         await vector_adapter.delete_collection("Entity)_name")
+
+
+@pytest.mark.asyncio
+async def test_conflict_review_deletes_only_outgoing_value_and_citation_links(monkeypatch):
+    from cognee.infrastructure.databases.graph.graph_db_interface import GraphDBInterface
+    from cognee.tasks.memify.review_conflicts.write_conflicts import (
+        _delete_value_and_citation_links,
+    )
+
+    class Adapter:
+        delete_edge_triples = GraphDBInterface.delete_edge_triples
+
+    module = types.ModuleType("cognee_community_hybrid_adapter_falkor.falkor_adapter")
+    module.FalkorDBAdapter = Adapter
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    compat.patch_falkor_adapter_graph_data()
+    adapter = Adapter()
+    adapter.query = AsyncMock()
+    await adapter.delete_edge_triples([])
+    adapter.query.assert_not_awaited()
+    adapter.get_neighborhood = AsyncMock(
+        return_value=(
+            [],
+            [
+                ("conflict", "v", "conflict_value", {}),
+                ("conflict", "chunk", "conflict_cites", {}),
+                ("conflict", "v", "conflict_subject", {}),
+                ("v", "conflict", "conflict_value", {}),
+                ("other", "chunk", "conflict_cites", {}),
+            ],
+        )
+    )
+    changes = [SimpleNamespace(conflict_id="conflict", dropped=False)]
+    await _delete_value_and_citation_links(adapter, changes)
+
+    adapter.query.assert_awaited_once()
+    query, params = adapter.query.await_args.args
+    assert "(s {id: e.src})-[r]->(t {id: e.dst})" in query
+    assert "coalesce(r.relationship_name, type(r)) = e.rel" in query
+    assert query.endswith("DELETE r")
+    assert params["edges"] == [
+        {"src": "conflict", "dst": "v", "rel": "conflict_value"},
+        {"src": "conflict", "dst": "chunk", "rel": "conflict_cites"},
+    ]
+    adapter.query.side_effect = RuntimeError("failed to delete links")
+    with pytest.raises(RuntimeError, match="failed to delete links"):
+        await _delete_value_and_citation_links(adapter, changes)
+
+
+def test_graph_patch_keeps_native_edge_deletion(monkeypatch):
+    native_delete = AsyncMock()
+    module = types.ModuleType("cognee_community_hybrid_adapter_falkor.falkor_adapter")
+    module.FalkorDBAdapter = SimpleNamespace(delete_edge_triples=native_delete)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    compat.patch_falkor_adapter_graph_data()
+    assert module.FalkorDBAdapter.delete_edge_triples is native_delete
