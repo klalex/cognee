@@ -156,6 +156,18 @@ def test_add_label_count_is_checked_against_the_combined_list(client):
 # ── remember ────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("form, expected", [({}, None), ({"chunk_size": "1024"}, 1024)])
+def test_remember_uses_automatic_chunk_size_unless_provided(client, form, expected):
+    with patch.object(remember_pkg, "remember", new_callable=AsyncMock) as remember:
+        remember.return_value = remember_completed()
+        response = client.post(
+            "/api/v1/remember", data={"datasetName": "docs", **form}, files=[UPLOAD]
+        )
+
+    assert response.status_code == 200, response.text
+    assert remember.call_args.kwargs["chunk_size"] == expected
+
+
 def test_remember_forwards_raw_data_strings_untouched(client):
     with patch.object(remember_pkg, "remember", new_callable=AsyncMock) as mock_remember:
         mock_remember.return_value = remember_completed()

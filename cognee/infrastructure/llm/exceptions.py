@@ -1,9 +1,37 @@
 import re
+from typing import get_args
+
+from pydantic import ValidationError
+from pydantic_core import ErrorType
 
 from cognee.exceptions.exceptions import CogneeConfigurationError, CogneeValidationError
 from cognee.shared.logging_utils import get_logger
 
 logger = get_logger()
+
+
+def llm_error_summary(error: Exception) -> str:
+    """Summarize validation failures without logging user input or model output."""
+    if not isinstance(error, ValidationError) or not error.error_count():
+        return type(error).__name__
+
+    # Locations can contain model-generated dictionary keys. Only expose
+    # known graph fields, never arbitrary keys, messages or input values.
+    first = error.errors(include_input=False, include_context=False, include_url=False)[0]
+    fields = {
+        "nodes",
+        "edges",
+        "id",
+        "type",
+        "name",
+        "description",
+        "source_node_id",
+        "target_node_id",
+        "relationship_name",
+    }
+    path = ".".join(key for key in first["loc"] if key in fields)
+    kind = first["type"] if first["type"] in get_args(ErrorType) else "custom"
+    return f"ValidationError count={error.error_count()} first={kind} field={path or 'response'}"
 
 
 class ContentPolicyFilterError(CogneeValidationError):

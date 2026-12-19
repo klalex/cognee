@@ -46,6 +46,7 @@ from tenacity import (
 from cognee.infrastructure.files.utils.open_data_file import open_data_file
 from cognee.infrastructure.llm.exceptions import (
     ContentPolicyFilterError,
+    llm_error_summary,
     raise_if_budget_exhausted,
 )
 from cognee.infrastructure.llm.retry_config import llm_retry_condition, llm_retry_stop_condition
@@ -59,7 +60,7 @@ from cognee.shared.rate_limiting import llm_rate_limiter_context_manager
 logger = get_logger()
 observe = get_observe()
 
-# Models on the prompted-JSON path routinely wrap their answer in a markdown
+# Even schema-capable proxies can wrap their answer in a markdown
 # fence (```json ... ```). That is not a malformed answer -- the JSON inside is
 # valid -- but model_validate_json() sees a backtick at column 1 and rejects it,
 # and the self-correction retry does not help because a model that fences once
@@ -314,7 +315,7 @@ class NativeLiteLLMAdapter:
                 **merged_kwargs,
             )
             response = cast(litellm.ModelResponse, response)
-        raw_content = response.choices[0].message.content or "{}"
+        raw_content = _strip_json_fence(response.choices[0].message.content or "{}")
         return _attach_raw_response(response_model.model_validate_json(raw_content), response)
 
     async def _acreate_json_fallback(
@@ -382,7 +383,7 @@ class NativeLiteLLMAdapter:
                     "litellm_native validation retry %s/%s: %s",
                     attempt + 1,
                     validation_attempts,
-                    exc,
+                    llm_error_summary(exc),
                 )
 
         # All self-correction attempts exhausted — surface the last error.
@@ -432,7 +433,7 @@ class NativeLiteLLMAdapter:
                         "using json fallback (%s)",
                         model,
                         response_model.__name__,
-                        error,
+                        llm_error_summary(error),
                     )
                     break
                 except BadRequestError as error:

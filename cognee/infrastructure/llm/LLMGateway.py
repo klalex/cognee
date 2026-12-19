@@ -11,7 +11,7 @@ from cognee.infrastructure.llm.config import (
     get_llm_context_config,
     resolve_structured_output_framework,
 )
-from cognee.infrastructure.llm.exceptions import raise_if_budget_exhausted
+from cognee.infrastructure.llm.exceptions import llm_error_summary, raise_if_budget_exhausted
 from cognee.infrastructure.llm.retry_config import raise_if_quota_error, should_retry_llm_exception
 from cognee.infrastructure.llm.types import TranscriptionReturnType
 from cognee.modules.observability.llm_calls import capture_enabled, capture_llm_call
@@ -190,16 +190,22 @@ async def _retry_extraction(
             error, (ContentPolicyViolationError, PermissionDeniedError)
         ) or not should_retry_llm_exception(error):
             raise
+        config = get_llm_context_config()
         logger.warning(
-            "Retrying graph extraction on the configured retry model (%s)", type(error).__name__
+            "Retrying graph extraction from %s on %s (%s)",
+            config.llm_model,
+            config.llm_extraction_retry_model,
+            llm_error_summary(error),
         )
 
     from cognee.infrastructure.llm.pipeline_stage import pipeline_stage
 
     with pipeline_stage("extraction_retry"):
-        return await LLMGateway.acreate_structured_output(
+        result = await LLMGateway.acreate_structured_output(
             text_input, system_prompt, response_model, **kwargs
         )
+        logger.info("Graph extraction retry succeeded on %s", config.llm_extraction_retry_model)
+        return result
 
 
 class LLMGateway:

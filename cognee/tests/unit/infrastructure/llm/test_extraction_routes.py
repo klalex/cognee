@@ -2,7 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from pydantic import BaseModel
@@ -165,3 +165,38 @@ async def test_unconfigured_extraction_keeps_existing_validation_retry(complete)
         ]
     finally:
         llm_config.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_native_fenced_graph_does_not_trigger_retry(complete, monkeypatch):
+    monkeypatch.setattr(native_adapter, "_supports_native_schema", lambda _: True)
+    complete.return_value = _response('```json\n{"nodes":["A"],"edges":[]}\n```')
+
+    assert (await _extract("A")).nodes == ["A"]
+    complete.assert_awaited_once()
+    assert complete.await_args.kwargs["model"] == "openai/extract"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw, reason",
+    [
+        ("private-content", "first=json_invalid field=response"),
+        ('{"nodes":["private-content"]}', "first=missing field=edges"),
+        ('```json\n{"nodes":{"private-content":1},"edges":[]}\n```', "first=list_type field=nodes"),
+    ],
+)
+async def test_retry_reports_only_validation_metadata(complete, monkeypatch, raw, reason):
+    monkeypatch.setattr(native_adapter, "_supports_native_schema", lambda _: True)
+    complete.side_effect = [_response(raw), _response('{"nodes":["A"],"edges":[]}')]
+
+    with patch("cognee.infrastructure.llm.LLMGateway.logger") as log:
+        assert (await _extract("sensitive-prompt")).nodes == ["A"]
+    log.warning.assert_called_once()
+    message, *args = log.warning.call_args.args
+    warning = message % tuple(args)
+    assert reason in warning
+    assert "openai/extract" in warning and "openai/retry" in warning
+    assert "private-content" not in str(log.mock_calls)
+    assert "sensitive-prompt" not in str(log.mock_calls)
+    assert any("retry succeeded" in str(call) for call in log.info.call_args_list)
