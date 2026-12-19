@@ -5,6 +5,9 @@ from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.modules.data.exceptions.exceptions import DatasetNotFoundError
 from cognee.modules.data.methods import get_authorized_dataset
 from cognee.modules.users.models import User
+from cognee.shared.logging_utils import get_logger
+
+logger = get_logger(__name__)
 
 
 async def get_formatted_graph_data(dataset_id: UUID, user: User):
@@ -16,23 +19,37 @@ async def get_formatted_graph_data(dataset_id: UUID, user: User):
         graph_client = await get_graph_engine()
         (nodes, edges) = await graph_client.get_graph_data()
 
-    return {
-        "nodes": [
+    # A relationship can introduce an endpoint before its node metadata is written.
+    # Keep its ID in the visualization so the relationship still has both endpoints.
+    formatted_nodes = []
+    untyped_count = 0
+    for node_id, properties in nodes:
+        node_type = properties.get("type")
+        if not isinstance(node_type, str) or not node_type.strip():
+            node_type = "Node"
+            untyped_count += 1
+        name = properties.get("name")
+        formatted_nodes.append(
             {
-                "id": str(node[0]),
-                "label": node[1]["name"]
-                if ("name" in node[1] and node[1]["name"] != "")
-                else f"{node[1]['type']}_{node[0]!s}",
-                "type": node[1]["type"],
+                "id": str(node_id),
+                "label": name
+                if isinstance(name, str) and name.strip()
+                else f"{node_type}_{node_id}",
+                "type": node_type,
                 "properties": {
                     key: value
-                    for key, value in node[1].items()
-                    if key not in ["id", "type", "name", "created_at", "updated_at"]
+                    for key, value in properties.items()
+                    if key not in {"id", "type", "name", "created_at", "updated_at"}
                     and value is not None
                 },
             }
-            for node in nodes
-        ],
+        )
+
+    if untyped_count:
+        logger.warning("Dataset graph contains %d nodes without a usable type", untyped_count)
+
+    return {
+        "nodes": formatted_nodes,
         "edges": [
             {
                 "source": str(edge[0]),
