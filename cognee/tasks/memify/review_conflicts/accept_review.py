@@ -1,10 +1,8 @@
 """Decide how much of the LLM's response to a review call may be written, and as what.
 
-Only validated labels of this call reach the writer. A label the call did not
-show, a repeated label or a conflict about a subject this call never asked
-about rejects the whole response: the caller discards it and retries on a
-smaller call. A subject the response simply left out is not an error — it is
-left unreviewed and selected again on the next run.
+Only validated labels of this call reach the writer. Repeating a reviewed
+subject is harmless. Unknown subjects, repeated facts and repeated drops
+reject the response. Omitted subjects remain eligible for the next run.
 """
 
 from datetime import datetime
@@ -27,6 +25,21 @@ from .models import AcceptedConflict, ConflictsToWrite, ReviewScope
 from .schema import ReportedConflict, ReviewResponse
 
 logger = get_logger("review_conflicts")
+
+
+class InvalidReviewSubject(ValueError):
+    """The model did not identify a valid set of subjects for this call."""
+
+
+def _resolve_subject(label: str, prompt: ReviewPrompt) -> str:
+    """Accept the bare label or its exact heading notation, including only subjects."""
+    label = label.strip()
+    if label.startswith("[") and label.endswith("]"):
+        label = label[1:-1]
+    subject = prompt.node_labels.get(label)
+    if subject is None or subject not in prompt.shown_facts:
+        raise InvalidReviewSubject("Unknown review subject")
+    return subject
 
 
 def accept_review_response(
@@ -54,15 +67,9 @@ def accept_review_response(
 
 def _resolve_reviewed_subjects(labels: list[str], prompt: ReviewPrompt) -> set[str]:
     """The subjects the response says it reviewed, each one a subject of this call."""
-    reviewed: set[str] = set()
-    for label in labels:
-        subject = prompt.node_labels.get(label)
-        if subject not in prompt.subject_ids or subject in reviewed:
-            raise ValueError("Unknown or repeated reviewed subject")
-        reviewed.add(subject)
-    if not reviewed:
-        raise ValueError("A review requires at least one reviewed subject")
-    return reviewed
+    if not labels:
+        raise InvalidReviewSubject("A review requires at least one reviewed subject")
+    return {_resolve_subject(label, prompt) for label in labels}
 
 
 def _find_unreviewed_subjects(prompt: ReviewPrompt, reviewed: set[str]) -> list[str]:
@@ -94,9 +101,7 @@ def _accept_conflicts(
     accepted: list[AcceptedConflict] = []
     identities: set[str] = set()
     for result in reported:
-        about = prompt.node_labels.get(result.about)
-        if about not in prompt.subject_ids:
-            raise ValueError("A conflict must belong to a subject of this call")
+        about = _resolve_subject(result.about, prompt)
         if about not in reviewed:
             continue
         item = _accept_conflict(result, about, scope, prompt)

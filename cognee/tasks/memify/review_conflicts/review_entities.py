@@ -15,7 +15,7 @@ from cognee.infrastructure.llm.prompts import render_prompt
 from cognee.infrastructure.llm.utils import get_llm_token_ceiling, get_llm_tokenizer
 from cognee.shared.logging_utils import get_logger
 
-from .accept_review import accept_review_response
+from .accept_review import InvalidReviewSubject, accept_review_response
 from .build_review_prompt import ReviewPrompt, build_review_prompt
 from .models import ConflictsToFinalize, ConflictsToWrite, ReviewScope
 from .schema import ReviewResponse
@@ -35,13 +35,18 @@ SUBJECTS_PER_CALL = 25
 MAX_RETRY_SPLIT_DEPTH = 1
 
 PROMPT_FILE = "review_conflicts.txt"
+SUBJECT_CORRECTION = (
+    "\n\nPrevious subject labels were invalid. Use only the allowed subject labels "
+    "in this prompt for reviewed and about. Return the complete corrected review."
+)
 
 logger = get_logger("review_conflicts")
 
 
 def _compute_user_prompt_token_budget(system_prompt: str, tokenizer) -> int:
     """What a call may spend on sections once it has paid the prompt and the schema."""
-    overhead = tokenizer.count_tokens(system_prompt) + tokenizer.count_tokens(
+    # Reserve the correction instruction so a retry can keep all the original facts.
+    overhead = tokenizer.count_tokens(system_prompt + SUBJECT_CORRECTION) + tokenizer.count_tokens(
         json.dumps(ReviewResponse.model_json_schema(), sort_keys=True)
     )
     return min(REVIEW_INPUT_TOKENS, get_llm_token_ceiling() // 2) - overhead
@@ -145,7 +150,7 @@ async def _review(
     splits_left: int,
     failed_entity_ids: list[str],
 ) -> AsyncIterator[ConflictsToWrite]:
-    """One LLM call, or — when it fails — two calls over half the subjects each.
+    """Split failed batches and give invalid subject labels one correction at the leaves.
 
     A call fails when the LLM raises or its response is rejected, and both are retried.
     Building the prompt and writing the conflicts stay outside the retry. The halves keep the
@@ -156,7 +161,15 @@ async def _review(
     prompt = build_review_prompt(scope, comparisons, sections)
     try:
         response = await _ask_llm(prompt, system_prompt)
-        to_write = accept_review_response(response, scope, prompt)
+        try:
+            to_write = accept_review_response(response, scope, prompt)
+        except InvalidReviewSubject:
+            if splits_left and len(sections) > 1:
+                raise
+            # A smaller batch is no longer possible. Never infer which subject the
+            # model meant or carry conflicts over from a rejected response.
+            response = await _ask_llm(prompt, system_prompt + SUBJECT_CORRECTION)
+            to_write = accept_review_response(response, scope, prompt)
     except LLMPaymentRequiredError:
         raise
     except Exception as error:
@@ -171,9 +184,15 @@ async def _review(
                     yield to_write
         else:
             failed_entity_ids.extend(sections)
-            logger.warning(
-                "Conflict review failed for entities %s: %s", list(sections), error, exc_info=True
-            )
+            if isinstance(error, InvalidReviewSubject):
+                logger.warning("Conflict review rejected %d subjects: %s", len(sections), error)
+            else:
+                logger.warning(
+                    "Conflict review failed for entities %s: %s",
+                    list(sections),
+                    error,
+                    exc_info=True,
+                )
         return
     failed_entity_ids.extend(to_write.unreviewed_entity_ids)
     yield to_write

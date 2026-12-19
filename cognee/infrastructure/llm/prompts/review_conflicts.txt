@@ -20,9 +20,8 @@ Return only labels shown here. Facts not shown are unknown, not false. Take date
 time words only from these lines; never invent one.
 
 # reviewed
-Return the `[n#]` label of every `Subject` heading and of no other entity. A subject you leave out
-is not reviewed: its conflicts are discarded and it waits for a later run. Include bare values
-such as a date or an amount, and subjects whose facts say little.
+Review every Subject heading. List each reviewed label once, using only the allowed subject
+labels for this call. Use these same labels for `about`. Omitted subjects wait for a later run.
 
 # conflicts
 A conflict is one attribute of one subject whose values cannot all be true at once. Report one

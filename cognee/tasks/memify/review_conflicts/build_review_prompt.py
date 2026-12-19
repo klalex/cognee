@@ -73,8 +73,10 @@ def build_review_prompt(
         )
         for subject in subject_ids
     ]
+    subject_labels = ", ".join(label_of_node[subject] for subject in subject_ids)
     text = "\n\n".join(
         rendered_sections
+        + [f"Allowed subject labels: {subject_labels}"]
         + _render_value_names(scope, node_labels, subject_ids)
         + _render_document_block(document_labels)
     )

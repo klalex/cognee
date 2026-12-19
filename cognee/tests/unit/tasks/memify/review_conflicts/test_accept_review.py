@@ -95,6 +95,24 @@ def test_invalid_output_rejects_call(scope, case):
         accept(scope, output)
 
 
+def test_repeated_subjects_do_not_duplicate_conflicts_or_cover_omissions(scope):
+    output = response()
+    output.reviewed = ["n1", " [n1] ", "n1"]
+    output.conflicts[0].about = "[n1]"
+    batch = accept(scope, output)
+    assert len(batch.accepted_conflicts) == 1
+    assert batch.accepted_conflicts[0].conflict.about_id == "acme"
+    assert batch.unreviewed_entity_ids == ["alice", "bob"]
+
+
+@pytest.mark.parametrize("label", ["n2", "[n2]", "n99", "n1]", "[[n1]]", ""])
+def test_reviewed_subject_cannot_be_a_value_or_an_unknown_label(scope, label):
+    prompt = build_prompt(scope, ["acme"])
+    assert prompt.node_labels["n2"] == "alice"
+    with pytest.raises(ValueError, match="Unknown review subject"):
+        accept_review_response(schema.ReviewResponse(reviewed=["n1", label]), scope, prompt)
+
+
 def test_conflict_about_an_unreviewed_subject_is_not_accepted(scope):
     output = response()
     output.reviewed.remove("n1")

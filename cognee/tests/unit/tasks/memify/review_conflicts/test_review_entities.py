@@ -215,6 +215,36 @@ async def test_generator_auto_drop_before_calls_and_no_output_cap(scope, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_single_subject_gets_a_corrected_review_without_reusing_rejected_conflicts(
+    scope, monkeypatch
+):
+    # The other two node labels in Acme's prompt are values, not subjects.
+    llm = AsyncMock(side_effect=[response(), schema.ReviewResponse(reviewed=["n1"])])
+    monkeypatch.setattr(review_entities.LLMGateway, "acreate_structured_output", llm)
+    (answer, end), failed = await review_all(scope)
+    assert not failed
+    assert answer.accepted_conflicts == end.accepted_conflicts == []
+    first, retry = [call.kwargs for call in llm.await_args_list]
+    assert first["text_input"] == retry["text_input"]
+    assert "Allowed subject labels: n1" in first["text_input"].splitlines()
+    assert retry["system_prompt"] == first["system_prompt"] + review_entities.SUBJECT_CORRECTION
+
+
+@pytest.mark.asyncio
+async def test_invalid_correction_is_left_for_the_next_run(scope, monkeypatch):
+    llm = AsyncMock(return_value=schema.ReviewResponse(reviewed=["n99"]))
+    monkeypatch.setattr(review_entities.LLMGateway, "acreate_structured_output", llm)
+    logger = Mock()
+    monkeypatch.setattr(review_entities, "logger", logger)
+    (end,), failed = await review_all(scope)
+    assert isinstance(end, ConflictsToFinalize)
+    assert failed == ["acme"]
+    assert llm.await_count == 2
+    logger.warning.assert_called_once()
+    assert not logger.warning.call_args.kwargs.get("exc_info")
+
+
+@pytest.mark.asyncio
 async def test_failed_call_splits_once_and_continues(scope, monkeypatch, every_entity_a_subject):
     llm = AsyncMock(
         side_effect=[
