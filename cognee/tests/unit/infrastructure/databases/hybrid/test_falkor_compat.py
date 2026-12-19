@@ -3,7 +3,8 @@
 import sys
 import types
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
 
@@ -279,3 +280,127 @@ async def test_has_collection_uses_the_vector_index_not_the_graph_name(monkeypat
 async def test_retrieve_leaves_scored_rows_unchanged():
     scored = SimpleNamespace(id="already-scored", payload={"text": "kept"})
     assert compat._scored_retrieve_rows([scored, []]) == [scored]
+
+
+@pytest.fixture
+def vector_adapter(monkeypatch):
+    from cognee.infrastructure.databases.vector.vector_db_interface import VectorDBInterface
+
+    class LegacyAdapter:
+        upsert_raw_vectors = VectorDBInterface.upsert_raw_vectors
+        score_by_ids = VectorDBInterface.score_by_ids
+        delete_collection = VectorDBInterface.delete_collection
+
+        async def retrieve(self, collection_name, data_point_ids):
+            return ["legacy"]
+
+        async def delete_data_points(self, collection_name, data_point_ids):
+            return "legacy"
+
+    module = types.ModuleType("cognee_community_hybrid_adapter_falkor.falkor_adapter")
+    module.FalkorDBAdapter = LegacyAdapter
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    compat.patch_falkor_adapter_vector_operations()
+    original = LegacyAdapter.retrieve
+    compat.patch_falkor_adapter_vector_operations()
+    assert LegacyAdapter.retrieve is original
+
+    adapter = LegacyAdapter()
+    adapter.graph_name = "shared"
+    adapter.driver = Mock()
+    adapter.embedding_engine = SimpleNamespace(get_vector_size=lambda: 2, embed_text=AsyncMock())
+    adapter.query = AsyncMock(return_value=SimpleNamespace(result_set=[]))
+    return adapter
+
+
+@pytest.mark.asyncio
+async def test_raw_vectors_create_index_and_merge_tags_without_embedding(vector_adapter):
+    adapter = vector_adapter
+    uid = uuid4()
+    points = [
+        {"id": uid, "vector": [0, 1], "payload": {"text": "old", "belongs_to_set": ["a"]}},
+        {"id": str(uid), "vector": [1, 0], "payload": {"text": "new", "belongs_to_set": ["b"]}},
+    ]
+    await adapter.upsert_raw_vectors("DatasetRoute_text", points)
+    adapter.embedding_engine.embed_text.assert_not_awaited()
+    adapter.driver.select_graph.assert_called_once_with("shared")
+    adapter.driver.select_graph.return_value.create_node_vector_index.assert_called_once_with(
+        "DatasetRoute", "text_vector", dim=2, similarity_function="cosine"
+    )
+    query, params = adapter.query.await_args.args
+    assert "MERGE (n:DatasetRoute" in query and "n.text_vector = vecf32(row.vector)" in query
+    assert "n.belongs_to_set" in query
+    assert params["rows"] == [
+        {
+            "id": str(uid),
+            "payload": {"id": str(uid), "text": "new"},
+            "vector": [1.0, 0.0],
+            "tags": ["a", "b"],
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_raw_vectors_validate_entire_batch_before_writing(vector_adapter):
+    point = {"id": uuid4(), "vector": [1, 0], "payload": {"text": "valid"}}
+    for bad in ({"vector": [0]}, {"vector": [0, float("nan")]}, {"payload": {"bad key": "x"}}):
+        with pytest.raises(ValueError):
+            await vector_adapter.upsert_raw_vectors(
+                "DatasetRoute_text", [point, {**point, "id": uuid4(), **bad}]
+            )
+    vector_adapter.query.assert_not_awaited()
+    vector_adapter.query.return_value.result_set = [[3]]
+    with pytest.raises(ValueError, match="dimension"):
+        await vector_adapter.upsert_raw_vectors("DatasetRoute_text", [point])
+    vector_adapter.query.assert_awaited_once()
+    vector_adapter.driver.select_graph.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_score_by_ids_scopes_each_batch_and_keeps_raw_distances(vector_adapter, monkeypatch):
+    monkeypatch.setattr(compat, "_SCORE_ID_BATCH_SIZE", 2)
+    a, b, missing = uuid4(), uuid4(), uuid4()
+    vector_adapter.query.side_effect = [
+        SimpleNamespace(result_set=[[str(a), 0.25]]),
+        SimpleNamespace(result_set=[[str(b), 1.5]]),
+    ]
+    assert await vector_adapter.score_by_ids("DatasetRoute_text", [], [1, 0]) == []
+    scores = await vector_adapter.score_by_ids("DatasetRoute_text", [a, missing, str(a), b], [1, 0])
+    assert [(r.id, r.score) for r in scores] == [(a, 0.25), (b, 1.5)]
+    calls = vector_adapter.query.await_args_list
+    assert [call.args[1]["ids"] for call in calls] == [[str(a), str(missing)], [str(b)]]
+    for call in calls:
+        query, params = call.args
+        assert "MATCH (n:DatasetRoute) WHERE n.id IN $ids" in query
+        assert "vec.cosineDistance(n.text_vector, vecf32($vector))" in query
+        assert params["vector"] == [1, 0]
+
+
+@pytest.mark.asyncio
+async def test_standalone_reads_and_deletes_are_label_scoped(vector_adapter):
+    uid = uuid4()
+    vector_adapter.query.return_value.result_set = [[{"id": str(uid), "text_vector": [0, 1]}]]
+    rows = await vector_adapter.retrieve("DatasetRoute_text", [uid], include_vector=True)
+    assert rows[0].id == uid and rows[0].payload["vector"] == [0, 1]
+    await vector_adapter.delete_data_points("DatasetRoute_text", [uid])
+    for call in vector_adapter.query.await_args_list:
+        assert "MATCH (n:DatasetRoute) WHERE n.id IN $ids" in call.args[0]
+        assert call.args[1] == {"ids": [str(uid)]}
+    assert await vector_adapter.retrieve("Entity_name", [uid]) == ["legacy"]
+    assert await vector_adapter.delete_data_points("Entity_name", [uid]) == "legacy"
+
+
+@pytest.mark.asyncio
+async def test_delete_collection_preserves_graph_nodes_and_handles_missing_index(vector_adapter):
+    graph = vector_adapter.driver.select_graph.return_value
+    vector_adapter.query.return_value.result_set = [[2]]
+    await vector_adapter.delete_collection("DatasetRoute_text")
+    graph.drop_node_vector_index.assert_called_once_with("DatasetRoute", "text_vector")
+    vector_adapter.query.assert_awaited_with("MATCH (n:DatasetRoute) DELETE n")
+    vector_adapter.query.return_value.result_set = []
+    await vector_adapter.delete_collection("DatasetRoute_text")
+    graph.drop_node_vector_index.assert_called_once()
+    await vector_adapter.delete_collection("Entity_name")
+    assert "REMOVE n.name_vector" in vector_adapter.query.await_args.args[0]
+    with pytest.raises(ValueError, match="collection"):
+        await vector_adapter.delete_collection("Entity)_name")

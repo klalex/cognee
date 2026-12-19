@@ -35,6 +35,7 @@ def _try_load_falkor_adapter() -> None:
         patch_falkor_adapter_has_collection,
         patch_falkor_adapter_provenance_kwargs,
         patch_falkor_adapter_retrieve,
+        patch_falkor_adapter_vector_operations,
     )
 
     if "falkor" not in supported_databases and "falkordb" not in supported_databases:
@@ -59,6 +60,7 @@ def _try_load_falkor_adapter() -> None:
     patch_falkor_adapter_filtered_graph_data()
     patch_falkor_adapter_has_collection()
     patch_falkor_adapter_retrieve()
+    patch_falkor_adapter_vector_operations()
 
 
 def _get_create_graph_engine_optional_defaults() -> dict:

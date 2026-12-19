@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import inspect
+import json
+import math
+import re
 from typing import Callable
 
 # FalkorDatasetDatabaseHandler creates this reserved node to keep an empty
@@ -170,6 +173,10 @@ def _vector_index_parts(collection_name: str) -> tuple[str, str] | None:
 
 def _wrap_has_collection(original: Callable):
     async def wrapped(self, collection_name: str) -> bool:
+        if collection_name in _STANDALONE_COLLECTIONS:
+            return (
+                await _vector_index_width(self, *_checked_vector_parts(collection_name)) is not None
+            )
         parts = _vector_index_parts(collection_name)
         checker = getattr(self, "has_vector_index", None)
         driver = getattr(self, "driver", None)
@@ -183,6 +190,176 @@ def _wrap_has_collection(original: Callable):
     wrapped.__name__ = getattr(original, "__name__", "wrapped")
     wrapped.__doc__ = getattr(original, "__doc__", None)
     return wrapped
+
+
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# These vector collections own their nodes. Other collections are fields on
+# graph nodes and may share them with other indexes and relationships.
+_STANDALONE_COLLECTIONS = {"DatasetRoute_text", "TruthCentroid_vector"}
+_SCORE_ID_BATCH_SIZE = 1000
+
+
+def patch_falkor_adapter_vector_operations() -> None:
+    """Fill in optional VectorDBInterface stubs on the community adapter."""
+    try:
+        from cognee_community_hybrid_adapter_falkor.falkor_adapter import FalkorDBAdapter
+    except ImportError:
+        return
+
+    from cognee.infrastructure.databases.vector.vector_db_interface import VectorDBInterface
+
+    if FalkorDBAdapter.upsert_raw_vectors is VectorDBInterface.upsert_raw_vectors:
+        FalkorDBAdapter.upsert_raw_vectors = _upsert_raw_vectors
+        # The legacy methods ignore collection_name. A routing row reuses the
+        # summary's UUID, so an ID-only lookup or delete is unsafe.
+        FalkorDBAdapter.retrieve = _scope_standalone_rows(FalkorDBAdapter.retrieve)
+        FalkorDBAdapter.delete_data_points = _scope_standalone_rows(
+            FalkorDBAdapter.delete_data_points, delete=True
+        )
+    if FalkorDBAdapter.score_by_ids is VectorDBInterface.score_by_ids:
+        FalkorDBAdapter.score_by_ids = _score_by_ids
+    if FalkorDBAdapter.delete_collection is VectorDBInterface.delete_collection:
+        FalkorDBAdapter.delete_collection = _delete_collection
+
+
+def _checked_vector_parts(collection_name: str) -> tuple[str, str]:
+    # The driver only parameterizes values, not Cypher identifiers.
+    parts = _vector_index_parts(collection_name)
+    if not parts or not all(_IDENTIFIER.fullmatch(part) for part in parts):
+        raise ValueError(f"Invalid FalkorDB vector collection: {collection_name!r}")
+    return parts
+
+
+async def _vector_index_width(self, label: str, key: str) -> int | None:
+    # graph.list_indices() uses GRAPH.RO_QUERY, which fails on a new graph.
+    # The adapter's GRAPH.QUERY works even on the very first routing write.
+    result = await self.query(
+        "CALL db.indexes() YIELD label, properties, types, options "
+        "WHERE label = $label AND $key IN properties AND 'VECTOR' IN types[$key] "
+        "RETURN options[$key].dimension",
+        {"label": label, "key": key},
+    )
+    return result.result_set[0][0] if result.result_set else None
+
+
+async def _ensure_vector_index(self, label: str, key: str, width: int) -> None:
+    from redis.exceptions import ResponseError
+
+    stored = await _vector_index_width(self, label, key)
+    if stored is None:
+        graph = self.driver.select_graph(self.graph_name)
+        try:
+            graph.create_node_vector_index(label, key, dim=width, similarity_function="cosine")
+            return
+        except ResponseError as exc:
+            # Another pipeline may have created the shared index concurrently.
+            if "already indexed" not in str(exc):
+                raise
+            stored = await _vector_index_width(self, label, key)
+            if stored is None:
+                raise
+    if stored != width:
+        raise ValueError(f"FalkorDB index {label}.{key} has dimension {stored}, expected {width}")
+
+
+def _scope_standalone_rows(original: Callable, *, delete: bool = False):
+    async def wrapped(self, collection_name, data_point_ids, *args, **kwargs):
+        if collection_name not in _STANDALONE_COLLECTIONS:
+            return await original(self, collection_name, data_point_ids, *args, **kwargs)
+        label, _ = _checked_vector_parts(collection_name)
+        action = "DELETE n" if delete else "RETURN n"
+        result = await self.query(
+            f"MATCH (n:{label}) WHERE n.id IN $ids {action}",
+            {"ids": [str(point_id) for point_id in data_point_ids]},
+        )
+        if delete:
+            return result
+        return _scored_retrieve_rows(
+            result.result_set,
+            collection_name=collection_name,
+            include_vector=kwargs.get("include_vector", False),
+        )
+
+    return wrapped
+
+
+async def _upsert_raw_vectors(self, collection_name: str, points: list[dict], payload_schema=None):
+    """Copy precomputed embeddings without calling the embedding service."""
+    from pydantic_core import to_jsonable_python
+
+    from cognee.infrastructure.databases.vector.embeddings.vector_size import engine_vector_size
+    from cognee.infrastructure.databases.vector.vector_db_interface import (
+        validate_raw_vector_points,
+    )
+
+    if not points:
+        return
+    label, key = _checked_vector_parts(collection_name)
+    width = await engine_vector_size(self.embedding_engine)
+    validated = validate_raw_vector_points(points, width)
+    rows = []
+    for point_id, point in validated.items():
+        payload = to_jsonable_python(point["payload"])
+        if payload_schema is not None:
+            payload = payload_schema.model_validate(payload).model_dump(mode="json")
+        # The pinned driver interpolates map keys without quoting them.
+        properties = {"id": point_id}
+        for name, value in payload.items():
+            if not _IDENTIFIER.fullmatch(name):
+                raise ValueError(f"Invalid FalkorDB property: {name!r}")
+            if name in {"id", "belongs_to_set"} or name.endswith("_vector") or value is None:
+                continue
+            properties[name] = json.dumps(value) if isinstance(value, dict) else value
+        vector = [float(value) for value in point["vector"]]
+        if not all(math.isfinite(value) for value in vector):
+            raise ValueError("Raw vector must contain finite numbers")
+        rows.append(
+            {
+                "id": point_id,
+                "payload": properties,
+                "tags": payload.get("belongs_to_set") or [],
+                "vector": vector,
+            }
+        )
+
+    await _ensure_vector_index(self, label, key, width)
+    # Replace standalone payloads, but preserve graph fields outside the index.
+    assignment = "=" if collection_name in _STANDALONE_COLLECTIONS else "+="
+    await self.query(
+        f"UNWIND $rows AS row MERGE (n:{label} {{id: row.id}}) "
+        "WITH n, row, list.dedup(coalesce(n.belongs_to_set, []) + row.tags) AS tags "
+        f"SET n {assignment} row.payload, n.belongs_to_set = tags, n.{key} = vecf32(row.vector)",
+        {"rows": rows},
+    )
+
+
+async def _score_by_ids(self, collection_name: str, data_point_ids, query_vector):
+    """Compute exact distances only for the IDs authorized by the caller."""
+    from cognee.infrastructure.databases.vector.models.ScoredResult import ScoredResult
+
+    label, key = _checked_vector_parts(collection_name)
+    ids = list(dict.fromkeys(str(point_id) for point_id in data_point_ids))
+    scores = []
+    for start in range(0, len(ids), _SCORE_ID_BATCH_SIZE):
+        rows = await self.query(
+            f"MATCH (n:{label}) WHERE n.id IN $ids AND n.{key} IS NOT NULL "
+            f"RETURN n.id, vec.cosineDistance(n.{key}, vecf32($vector))",
+            {"ids": ids[start : start + _SCORE_ID_BATCH_SIZE], "vector": query_vector},
+        )
+        scores.extend(ScoredResult(id=point_id, score=score) for point_id, score in rows.result_set)
+    return scores
+
+
+async def _delete_collection(self, collection_name: str) -> None:
+    """Drop only the requested vector index and its rows, never the graph."""
+    label, key = _checked_vector_parts(collection_name)
+    graph = self.driver.select_graph(self.graph_name)
+    if await _vector_index_width(self, label, key) is not None:
+        graph.drop_node_vector_index(label, key)
+    if collection_name in _STANDALONE_COLLECTIONS:
+        await self.query(f"MATCH (n:{label}) DELETE n")
+    else:
+        await self.query(f"MATCH (n:{label}) WHERE n.{key} IS NOT NULL REMOVE n.{key}")
 
 
 def patch_falkor_adapter_retrieve() -> None:
