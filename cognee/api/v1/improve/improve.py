@@ -40,6 +40,7 @@ from cognee.infrastructure.locks.session_lock import (
     improve_lock_keys,
     release_improve_lock_many,
 )
+from cognee.modules.data.exceptions import DatasetNotFoundError
 from cognee.modules.improve import (
     DEFAULT_STAGES,
     REASON_ABORTED_BY_FATAL_STAGE,
@@ -369,6 +370,19 @@ async def improve(
                                     inputs.dataset_id, getattr(inputs.dataset, "owner_id", None)
                                 )
                             )
+                        except DatasetNotFoundError:
+                            # Authorization succeeded before we queued. A delete can win
+                            # the lock in between. Do not advance any stage watermark.
+                            from cognee.modules.pipelines.models import OperationOutcome
+
+                            await release_improve_lock_many(lock_keys)
+                            stages = list(DEFAULT_STAGES)
+                            if inputs.legacy_memify is not None:
+                                stages.append(LegacyCustomTasksStage())
+                            _skip_stages(result, stages, "dataset_deleted")
+                            result.finished = True
+                            operation.set_outcome(OperationOutcome.NOOP)
+                            return
                         except BaseException:
                             await release_improve_lock_many(lock_keys)
                             raise

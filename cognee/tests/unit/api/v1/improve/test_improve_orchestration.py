@@ -781,6 +781,41 @@ async def test_a_queued_run_probes_the_graph_engine_only_once_it_holds_the_claim
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("background", [False, True])
+async def test_deleted_dataset_skips_stages_and_releases_claim(harness, background):
+    from cognee.modules.data.exceptions import DatasetNotFoundError
+    from cognee.modules.pipelines.models import OperationOutcome
+
+    stage = FakeStage("review_conflicts")
+    harness.use_stages([stage])
+    probe = harness.improve_mod.resolve_graph_capabilities
+    probe.side_effect = DatasetNotFoundError("removed while waiting")
+    result = await harness.improve(session_id="s", run_in_background=background)
+    await result.wait()
+    assert result.status == "skipped"
+    assert result.stages[0].reason == "dataset_deleted"
+    assert stage.gate_calls == 0
+    assert harness.operations[0].outcome == OperationOutcome.NOOP
+    probe.side_effect = None
+    retry = await asyncio.wait_for(harness.improve(session_id="s"), 1)
+    assert retry.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_probe_does_not_assume_support_for_a_deleted_dataset(monkeypatch):
+    from cognee import context_global_variables
+    from cognee.modules.data.exceptions import DatasetNotFoundError
+    from cognee.modules.improve.capabilities import resolve_graph_capabilities
+
+    def missing(*args):
+        raise DatasetNotFoundError("removed")
+
+    monkeypatch.setattr(context_global_variables, "set_database_global_context_variables", missing)
+    with pytest.raises(DatasetNotFoundError):
+        await resolve_graph_capabilities(uuid4(), uuid4())
+
+
+@pytest.mark.asyncio
 async def test_cancellation_during_the_probe_releases_the_lock(harness):
     """The probe runs after the claim but before execute_stages' finally
     exists; a task cancelled there (client disconnect, wait_for timeout) must

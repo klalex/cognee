@@ -99,11 +99,15 @@ async def resolve_graph_capabilities(dataset_id: UUID, owner_id: UUID | None) ->
     """
     from cognee.context_global_variables import set_database_global_context_variables
     from cognee.infrastructure.databases.graph import get_graph_engine
+    from cognee.modules.data.exceptions import DatasetNotFoundError
 
     try:
         async with set_database_global_context_variables(dataset_id, owner_id):
             engine = await get_graph_engine()
             return probe_graph_capabilities(engine)
+    except DatasetNotFoundError:
+        # A dataset removed while improve waited for its lock has no graph to probe.
+        raise
     except Exception as error:
         logger.warning(
             "improve: graph capability probe failed, assuming support: %s", error, exc_info=True
