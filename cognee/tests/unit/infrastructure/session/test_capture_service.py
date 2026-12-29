@@ -12,6 +12,7 @@ import pytest_asyncio
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from cognee.infrastructure.background_tasks import wait_for_background_tasks
 from cognee.infrastructure.databases.cache.sql.capture import CaptureConflictError
 from cognee.infrastructure.databases.cache.sql.SqlCacheAdapter import SqlCacheAdapter
 from cognee.infrastructure.databases.cache.sql.tables import (
@@ -81,6 +82,10 @@ async def service(tmp_path, monkeypatch):
         index=index,
         args=args,
     )
+    # A trace write starts the pending-extraction batch in the background, on this
+    # adapter. Let it finish before the stores close, or it is left pending on a
+    # closed loop and the process-wide registry counts it for every later test.
+    assert await wait_for_background_tasks(timeout=5)
     await adapter.close()
     await engine.dispose()
 
@@ -356,12 +361,17 @@ async def _error_count(service):
 
 
 @pytest.mark.asyncio
-async def test_admitted_error_trace_counts_and_extracts_once(service, monkeypatch):
+@pytest.mark.parametrize("mode", [None, "coding", "default"])
+async def test_admitted_error_trace_counts_and_extracts_once(service, monkeypatch, mode):
     from cognee.infrastructure.session.session_manager import SessionManager
 
     extract = AsyncMock()
     monkeypatch.setattr(SessionManager, "_maybe_extract_agent_context", extract)
-    args = {**service.args, "entry": _error_trace()}
+    entry = _error_trace()
+    entry.distillation_mode = mode
+    if mode is None:
+        assert "distillation_mode" not in entry.model_dump(mode="json")
+    args = {**service.args, "entry": entry}
 
     receipt = await capture.remember_capture(**args)
     assert await capture.remember_capture(**args) == receipt
@@ -369,6 +379,7 @@ async def test_admitted_error_trace_counts_and_extracts_once(service, monkeypatc
     assert await _error_count(service) == 1
     extract.assert_awaited_once()
     assert extract.await_args.kwargs["trace_id"] == receipt["entry_id"]
+    assert extract.await_args.kwargs["distillation_mode"] == mode
     assert extract.await_args.kwargs["status"] == "error"
 
 
@@ -403,7 +414,6 @@ async def test_capture_returns_its_receipt_while_the_llm_batch_runs(service, mon
     import asyncio
 
     import cognee.infrastructure.session.agent_context_extraction as ace
-    from cognee.infrastructure.background_tasks import wait_for_background_tasks
     from cognee.infrastructure.session.session_manager import SessionManager
 
     release = asyncio.Event()

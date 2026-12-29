@@ -5,6 +5,9 @@ import inspect
 import os
 from numbers import Number
 
+from cognee.infrastructure.databases.check_database_location import (
+    ensure_database_location_allowed,
+)
 from cognee.infrastructure.databases.dataset_queue.pinning import dataset_queue_pin_predicate
 from cognee.infrastructure.databases.utils.closing_lru_cache import closing_lru_cache
 from cognee.infrastructure.databases.utils.engine_cache_ops import EngineCacheOps
@@ -51,7 +54,7 @@ def _try_load_falkor_adapter() -> None:
                         error,
                     )
                     return
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - optional adapters can fail during registration
                 logger.warning("Failed to load Falkor adapter module '%s': %s", module_name, error)
                 return
 
@@ -495,6 +498,7 @@ def _create_graph_engine(
     elif graph_database_provider in ("ladybug", "kuzu"):
         if not graph_file_path:
             raise OSError("Missing required Ladybug database path.")
+        ensure_database_location_allowed(graph_database_provider, graph_file_path)
 
         from .ladybug.adapter import LadybugAdapter
 
@@ -524,62 +528,6 @@ def _create_graph_engine(
             username=graph_database_username,
             password=graph_database_password,
         )
-    elif graph_database_provider == "neptune":
-        try:
-            from langchain_aws import NeptuneAnalyticsGraph
-        except ImportError:
-            raise ImportError(
-                "langchain_aws is not installed. Please install it with 'pip install langchain_aws'"
-            )
-
-        if not graph_database_url:
-            raise OSError("Missing Neptune endpoint.")
-
-        from .neptune_driver.adapter import NEPTUNE_ENDPOINT_URL, NeptuneGraphDB
-
-        if not graph_database_url.startswith(NEPTUNE_ENDPOINT_URL):
-            raise ValueError(
-                f"Neptune endpoint must have the format {NEPTUNE_ENDPOINT_URL}<GRAPH_ID>"
-            )
-
-        graph_identifier = graph_database_url.replace(NEPTUNE_ENDPOINT_URL, "")
-
-        return NeptuneGraphDB(
-            graph_id=graph_identifier,
-        )
-
-    elif graph_database_provider == "neptune_analytics":
-        """
-        Creates a graph DB from config
-        We want to use a hybrid (graph & vector) DB and we should update this
-        to make a single instance of the hybrid configuration (with embedder)
-        instead of creating the hybrid object twice.
-        """
-        try:
-            from langchain_aws import NeptuneAnalyticsGraph
-        except ImportError:
-            raise ImportError(
-                "langchain_aws is not installed. Please install it with 'pip install langchain_aws'"
-            )
-
-        if not graph_database_url:
-            raise OSError("Missing Neptune endpoint.")
-
-        from ..hybrid.neptune_analytics.NeptuneAnalyticsAdapter import (
-            NEPTUNE_ANALYTICS_ENDPOINT_URL,
-            NeptuneAnalyticsAdapter,
-        )
-
-        if not graph_database_url.startswith(NEPTUNE_ANALYTICS_ENDPOINT_URL):
-            raise ValueError(
-                f"Neptune endpoint must have the format '{NEPTUNE_ANALYTICS_ENDPOINT_URL}<GRAPH_ID>'"
-            )
-
-        graph_identifier = graph_database_url.replace(NEPTUNE_ANALYTICS_ENDPOINT_URL, "")
-
-        return NeptuneAnalyticsAdapter(
-            graph_id=graph_identifier,
-        )
     elif graph_database_provider == "turso":
         # Local Turso database file on the rewrite engine (pyturso). Prefer an
         # explicit GRAPH_DATABASE_URL (absolute path); otherwise fall back to the
@@ -596,6 +544,7 @@ def _create_graph_engine(
                 "Missing Turso database path (set GRAPH_DATABASE_URL to an absolute Turso "
                 "database file path, or rely on the default graph_file_path)."
             )
+        ensure_database_location_allowed(graph_database_provider, db_path)
         from cognee.infrastructure.databases.turso import require_turso
 
         require_turso()
@@ -611,8 +560,6 @@ def _create_graph_engine(
         "kuzu-remote",
         "postgres_demo",
         "postgres",
-        "neptune",
-        "neptune_analytics",
         "falkor",
         "falkordb",
         "turso",
@@ -627,7 +574,8 @@ def _create_graph_engine(
 
     raise OSError(
         f"Unsupported graph database provider: {graph_database_provider}. "
-        f"Supported providers are: {', '.join(all_providers)}"
+        f"Supported providers are: {', '.join(all_providers)}. "
+        "Other providers are community adapters that must be installed and registered first: https://github.com/topoteretes/cognee-community"
     )
 
 

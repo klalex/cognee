@@ -1,5 +1,7 @@
 import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
+import uuid
+from types import SimpleNamespace
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -252,7 +254,59 @@ class TestSessionManager:
             session_manager=sm,
             user_id="u1",
             session_id="s1",
+            admission=ANY,
         )
+
+    @pytest.mark.asyncio
+    async def test_trace_extraction_asks_the_host_about_the_session_and_dataset(
+        self, mock_cache, monkeypatch
+    ):
+        """The admission handed to the extractor asks the host check with the manager's dataset."""
+        import cognee.infrastructure.session.agent_context_extraction as ace
+        from cognee.modules.improve import (
+            clear_auto_improve_admission,
+            register_auto_improve_admission,
+        )
+        from cognee.modules.users import methods as user_methods
+
+        dataset_id = uuid.uuid4()
+        user_id = uuid.uuid4()
+        sm = SessionManager(cache_engine=mock_cache, dataset_id=dataset_id)
+        pending_spy = AsyncMock(return_value=[])
+        monkeypatch.setattr(ace, "extract_live_agent_context", AsyncMock(return_value=[]))
+        monkeypatch.setattr(ace, "extract_pending_agent_context", pending_spy)
+        monkeypatch.setattr(sm, "is_auto_feedback_enabled", lambda: True)
+
+        async def get_user(looked_up):
+            return SimpleNamespace(id=looked_up)
+
+        asked = []
+
+        async def check(**context):
+            asked.append(context)
+            return "insufficient_credits"
+
+        monkeypatch.setattr(user_methods, "get_user", get_user)
+        register_auto_improve_admission(check)
+        try:
+            await sm.add_agent_trace_step(
+                user_id=str(user_id),
+                origin_function="run_tests",
+                status="success",
+                session_id="s1",
+                generate_feedback_with_llm=False,
+            )
+            assert await wait_for_background_tasks(timeout=5)
+            reason = await pending_spy.await_args.kwargs["admission"]()
+        finally:
+            clear_auto_improve_admission()
+
+        assert reason == "insufficient_credits"
+        assert len(asked) == 1
+        assert asked[0]["user"].id == user_id
+        assert asked[0]["dataset_id"] == dataset_id
+        assert asked[0]["session_id"] == "s1"
+        assert asked[0]["session_ids"] == ["s1"]
 
     @pytest.mark.asyncio
     async def test_trace_write_does_not_wait_for_the_llm_batch(self, sm, mock_cache, monkeypatch):
@@ -314,10 +368,14 @@ class TestSessionManager:
         assert pending_spy.await_count == 2
 
     @pytest.mark.asyncio
-    async def test_add_agent_trace_step_skips_extraction_in_coding_mode(
-        self, sm, mock_cache, monkeypatch
+    @pytest.mark.parametrize(
+        ("configured", "mode", "expected_live_calls"),
+        [("coding", None, 0), ("", "coding", 0), ("coding", "default", 1)],
+    )
+    async def test_add_agent_trace_step_respects_distillation_mode(
+        self, sm, mock_cache, monkeypatch, configured, mode, expected_live_calls
     ):
-        """DISTILLATION_MODE=coding extracts once per unit from improve(), never per trace."""
+        """Coding mode defers both extractors. The default mode runs both when enabled."""
         import cognee.infrastructure.session.agent_context_extraction as ace
         import cognee.modules.improve.config as improve_config
 
@@ -326,7 +384,8 @@ class TestSessionManager:
         monkeypatch.setattr(ace, "extract_live_agent_context", live_spy)
         monkeypatch.setattr(ace, "extract_pending_agent_context", pending_spy)
         monkeypatch.setattr(sm, "is_auto_feedback_enabled", lambda: True)
-        monkeypatch.setattr(improve_config, "coding_distillation_enabled", lambda: True)
+        config = improve_config.ImproveConfig(distillation_mode=configured)
+        monkeypatch.setattr(improve_config, "get_improve_config", lambda: config)
 
         trace_id = await sm.add_agent_trace_step(
             user_id="u1",
@@ -335,12 +394,13 @@ class TestSessionManager:
             session_id="s1",
             error_message="No changes to make",
             generate_feedback_with_llm=False,
+            distillation_mode=mode,
         )
 
         assert trace_id
         mock_cache.append_agent_trace_step.assert_awaited_once()
-        live_spy.assert_not_awaited()
-        pending_spy.assert_not_awaited()
+        assert await wait_for_background_tasks(timeout=5)
+        assert live_spy.await_count == pending_spy.await_count == expected_live_calls
 
     @pytest.mark.asyncio
     async def test_add_agent_trace_step_survives_an_invalid_improve_setting(
@@ -354,7 +414,7 @@ class TestSessionManager:
             raise ValueError("distillation_mode: Input should be '' or 'coding'")
 
         monkeypatch.setattr(sm, "is_auto_feedback_enabled", lambda: True)
-        monkeypatch.setattr(improve_config, "coding_distillation_enabled", refuse)
+        monkeypatch.setattr(improve_config, "get_improve_config", refuse)
 
         trace_id = await sm.add_agent_trace_step(
             user_id="u1",
@@ -755,7 +815,26 @@ class TestSessionManager:
         entries = await sm.get_agent_trace_session(user_id="u1", session_id="s1")
         assert len(entries) == 1
         assert entries[0]["trace_id"] == "t1"
-        mock_cache.get_agent_trace_session.assert_called_once_with("u1", "s1", last_n=None)
+        mock_cache.get_agent_trace_session.assert_called_once_with(
+            "u1", "s1", last_n=None, start=None, end=None
+        )
+
+    @pytest.mark.asyncio
+    async def test_get_agent_trace_session_forwards_a_range(self, sm, mock_cache):
+        mock_cache.get_agent_trace_session.return_value = []
+        await sm.get_agent_trace_session(user_id="u1", session_id="s1", start=0, end=9)
+        mock_cache.get_agent_trace_session.assert_called_once_with(
+            "u1", "s1", last_n=None, start=0, end=9
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{"start": 1}, {"end": 2}, {"start": 3, "end": 3}, {"start": 0, "end": 2, "last_n": 1}],
+    )
+    async def test_get_agent_trace_session_rejects_a_bad_range(self, sm, kwargs):
+        with pytest.raises(SessionParameterValidationError):
+            await sm.get_agent_trace_session(user_id="u1", session_id="s1", **kwargs)
 
     @pytest.mark.asyncio
     async def test_get_agent_trace_session_unavailable_returns_empty(self, sm_unavailable):
@@ -1006,8 +1085,14 @@ class TestSessionManager:
         mock_cache.create_qa_entry.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_generate_completion_with_session_available_calls_add_qa(self, sm, mock_cache):
+    async def test_generate_completion_with_session_available_calls_add_qa(
+        self, sm, mock_cache, monkeypatch
+    ):
         """When session available, generate_completion_with_session gets history, generates, saves QA."""
+        # The turn analysis asks the manager's own gate, which reads the live environment
+        # (pinned on above), not the CacheConfig patched below. Left on, the analysis is a
+        # real model call.
+        monkeypatch.setattr(sm, "is_auto_feedback_enabled", lambda: False)
         with (
             patch(
                 "cognee.infrastructure.session.session_manager.session_user"
@@ -1018,6 +1103,10 @@ class TestSessionManager:
                 new_callable=AsyncMock,
                 return_value=("Generated answer", "", None),
             ) as mock_generate,
+            patch(
+                "cognee.infrastructure.session.session_turn.analyze_turn_for_session_context",
+                new_callable=AsyncMock,
+            ) as mock_analysis,
         ):
             mock_user = MagicMock()
             mock_user.id = "u1"
@@ -1039,6 +1128,7 @@ class TestSessionManager:
 
         assert result == "Generated answer"
         mock_generate.assert_awaited_once()
+        mock_analysis.assert_not_awaited()
         mock_cache.create_qa_entry.assert_called_once()
         call_kw = mock_cache.create_qa_entry.call_args.kwargs
         assert call_kw["user_id"] == "u1"
@@ -1079,9 +1169,14 @@ class TestSessionManager:
 
     @pytest.mark.asyncio
     async def test_generate_completion_with_session_feedback_only_records_qa(self, sm, mock_cache):
-        """When no query_to_answer is present: return the acknowledgement and record it
-        as a QA entry (question + acknowledgement, no served context)."""
+        """Absent query_to_answer still completes from context and records the answer
+        with its graph evidence, which session invalidation matches against deleted data."""
         with (
+            patch(
+                "cognee.infrastructure.session.session_turn.generate_session_completion_with_optional_summary",
+                new_callable=AsyncMock,
+                return_value=("Retrieved answer", "ctx", None),
+            ),
             patch(
                 "cognee.infrastructure.session.session_manager.session_user"
             ) as mock_session_user,
@@ -1111,15 +1206,17 @@ class TestSessionManager:
                 context="ctx",
                 user_prompt_path="user.txt",
                 system_prompt_path="sys.txt",
+                used_graph_element_ids={"node_ids": ["n1"]},
             )
 
-        assert result == "Thanks for your feedback!"
+        assert result == "Retrieved answer"
         mock_cache.update_qa_entry.assert_not_called()
         mock_cache.create_qa_entry.assert_called_once()
         qa_kw = mock_cache.create_qa_entry.call_args.kwargs
         assert qa_kw["question"] == "thanks, that was helpful!"
-        assert qa_kw["answer"] == "Thanks for your feedback!"
-        assert qa_kw["used_session_context_ids"] is None
+        assert qa_kw["answer"] == "Retrieved answer"
+        assert not qa_kw["used_session_context_ids"]
+        assert qa_kw["used_graph_element_ids"] == {"node_ids": ["n1"]}
 
     @pytest.mark.asyncio
     async def test_generate_completion_with_session_feedback_and_followup_persists_and_adds_qa(
@@ -1173,9 +1270,11 @@ class TestSessionManager:
 
     @pytest.mark.asyncio
     async def test_generate_completion_with_session_auto_feedback_disabled_add_qa_no_feedback(
-        self, sm, mock_cache
+        self, sm, mock_cache, monkeypatch
     ):
         """When caching True but auto_feedback False: add_qa called, no add_feedback."""
+        # Off at the gate the turn analysis asks: the CacheConfig patched below is not it.
+        monkeypatch.setattr(sm, "is_auto_feedback_enabled", lambda: False)
         with (
             patch(
                 "cognee.infrastructure.session.session_manager.session_user"
@@ -1186,6 +1285,10 @@ class TestSessionManager:
                 new_callable=AsyncMock,
                 return_value=("Generated answer", "", None),
             ),
+            patch(
+                "cognee.infrastructure.session.session_turn.analyze_turn_for_session_context",
+                new_callable=AsyncMock,
+            ) as mock_analysis,
         ):
             mock_user = MagicMock()
             mock_user.id = "u1"
@@ -1204,6 +1307,7 @@ class TestSessionManager:
             )
 
         assert result == "Generated answer"
+        mock_analysis.assert_not_awaited()
         mock_cache.create_qa_entry.assert_called_once()
         mock_cache.update_qa_entry.assert_not_called()
 
@@ -1299,13 +1403,18 @@ class TestSessionManager:
     async def test_generate_completion_with_session_feedback_records_despite_rating_failure(
         self, sm, mock_cache
     ):
-        """A no-answer turn still records its QA entry even if rating persistence
+        """A retrieval turn still records its QA entry even if rating persistence
         (update_qa_entry) fails — that failure is swallowed fail-open."""
         mock_cache.update_qa_entry = AsyncMock(side_effect=Exception("Cache write failed"))
         mock_cache.get_latest_qa_entries.return_value = [
             SessionQAEntry(qa_id="last-qa-789", question="Q", context="", answer="A", time="t")
         ]
         with (
+            patch(
+                "cognee.infrastructure.session.session_turn.generate_session_completion_with_optional_summary",
+                new_callable=AsyncMock,
+                return_value=("Retrieved answer", "ctx", None),
+            ),
             patch(
                 "cognee.infrastructure.session.session_manager.session_user"
             ) as mock_session_user,
@@ -1334,7 +1443,7 @@ class TestSessionManager:
                 system_prompt_path="sys.txt",
             )
 
-        assert result == "Thanks for your feedback!"
+        assert result == "Retrieved answer"
         mock_cache.create_qa_entry.assert_called_once()
 
     @pytest.mark.asyncio
@@ -1397,6 +1506,11 @@ class TestSessionManager:
         ]
         with (
             patch(
+                "cognee.infrastructure.session.session_turn.generate_session_completion_with_optional_summary",
+                new_callable=AsyncMock,
+                return_value=("Retrieved answer", "ctx", None),
+            ),
+            patch(
                 "cognee.infrastructure.session.session_manager.session_user"
             ) as mock_session_user,
             patch("cognee.infrastructure.session.session_manager.CacheConfig") as mock_config_cls,
@@ -1424,7 +1538,7 @@ class TestSessionManager:
                 system_prompt_path="sys.txt",
             )
 
-        assert result == "Thanks!"
+        assert result == "Retrieved answer"
         mock_cache.update_qa_entry.assert_not_called()
         mock_cache.create_qa_entry.assert_called_once()
         qa_kw = mock_cache.create_qa_entry.call_args.kwargs

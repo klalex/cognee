@@ -42,7 +42,6 @@ class LoaderEngine:
             # preferred_loaders={"csv_loader": {}}.
             "dlt_csv_loader",
             "csv_loader",
-            "unstructured_loader",
             "advanced_pdf_loader",
             "docling_loader",
         ]
