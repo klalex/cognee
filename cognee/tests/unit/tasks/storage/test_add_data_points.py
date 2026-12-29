@@ -4,6 +4,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from sqlalchemy.exc import DBAPIError
+from tenacity import wait_none
 
 from cognee.infrastructure.engine import DataPoint
 from cognee.modules.chunking.models.DocumentChunk import DocumentChunk
@@ -689,6 +691,49 @@ async def test_add_data_points_old_graph_uses_ledger_and_skips_attach(
     graph_engine.attach_edge_source_refs.assert_not_called()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sqlstate, failures, attempts",
+    [("40P01", 1, 2), ("40P01", 3, 3), ("23505", 1, 1)],
+)
+async def test_ledger_retries_entire_transaction_only_for_deadlocks(sqlstate, failures, attempts):
+    driver_error = Exception("sensitive graph payload")
+    driver_error.sqlstate = sqlstate
+    error = DBAPIError("INSERT", {}, driver_error)
+    sessions = [AsyncMock() for _ in range(attempts)]
+    write = adp_module._write_relational_ledger.retry_with(wait=wait_none())
+    ids = {
+        "tenant_id": uuid4(),
+        "user_id": uuid4(),
+        "dataset_id": uuid4(),
+        "data_id": uuid4(),
+        "pipeline_run_id": uuid4(),
+    }
+    with (
+        patch.object(adp_module, "get_async_session", side_effect=[_AsyncCM(s) for s in sessions]),
+        patch.object(adp_module, "upsert_nodes", new_callable=AsyncMock) as nodes,
+        patch.object(adp_module, "upsert_edges", new_callable=AsyncMock) as edges,
+        patch.object(adp_module, "logger") as log,
+    ):
+        edges.side_effect = [error] * failures + [None]
+        if failures == attempts:
+            with pytest.raises(DBAPIError) as raised:
+                await write([], [], **ids)
+            assert raised.value is error
+        else:
+            await write([], [], **ids)
+
+    for upsert in (nodes, edges):
+        assert [call.kwargs["session"] for call in upsert.await_args_list] == sessions
+    for session in sessions[:failures]:
+        session.commit.assert_not_awaited()
+    if failures < attempts:
+        sessions[-1].commit.assert_awaited_once()
+    assert log.warning.call_count == attempts - 1
+    assert log.error.call_count == int(sqlstate == "40P01" and failures == attempts)
+    assert "sensitive graph payload" not in str(log.mock_calls)
+
+
 def test_entity_description_not_in_index_fields():
     from cognee.modules.engine.models import Entity, EntityType
 
@@ -956,5 +1001,9 @@ async def test_add_data_points_relational_upserts_happen_before_graph_and_vector
         call_order.index("graph_add_edges"),
         call_order.index("index_edges"),
     )
-    assert call_order[:3] == ["upsert_nodes", "upsert_edges", "upsert_edges"]
-    assert first_graph_index >= 3
+    assert call_order[:first_graph_index] == ["upsert_nodes", "upsert_edges"]
+    mock_upsert_edges.assert_awaited_once()
+    assert [edge[2] for edge in mock_upsert_edges.await_args.args[0]] == [
+        "related_to",
+        "custom_edge",
+    ]

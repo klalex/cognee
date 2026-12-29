@@ -82,6 +82,9 @@ async def upsert_edges(
     if not edges_to_add:
         return
 
+    # Concurrent documents can share edge IDs. Order the whole transaction
+    # before batching so they acquire conflicting keys in the same order.
+    edges_to_add.sort(key=lambda row: row["id"])
     for start_index in range(0, len(edges_to_add), UPSERT_BATCH_SIZE):
         edge_batch = edges_to_add[start_index : start_index + UPSERT_BATCH_SIZE]
         # on_conflict_do_nothing intentionally preserves the FIRST run's

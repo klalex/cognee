@@ -562,8 +562,8 @@ jobs:
           python-version: '3.11.x'
           extra-dependencies: "postgres"
 
-      # No LLM or embedding calls: both suites stub the embedding engine.
-      - name: Run live PGVector adapter tests
+      # No external LLM or embedding calls.
+      - name: Run live PGVector and relational ledger tests
         env:
           ENV: 'dev'
           TEST_PGVECTOR_URL: postgresql+asyncpg://cognee:cognee@${{ inputs.ci-image != '' && 'postgres' || '127.0.0.1' }}:5432/cognee_db
@@ -572,6 +572,7 @@ jobs:
           cognee/tests/integration/test_pgvector_hnsw_live.py
           cognee/tests/integration/test_belongs_to_set_pgvector.py
           cognee/tests/integration/test_pgvector_concurrent_writes_live.py
+          cognee/tests/integration/test_relational_ledger_concurrency.py
           cognee/tests/integration/test_pgvector_partitions_live.py
           cognee/tests/integration/test_pgvector_upsert_row_locks_live.py
           cognee/tests/integration/test_pgvector_upsert_live.py

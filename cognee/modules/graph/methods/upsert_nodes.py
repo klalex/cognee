@@ -58,6 +58,8 @@ async def upsert_nodes(
         for node in nodes
     ]
 
+    # Use the stored primary key, which differs from the source node ID.
+    node_rows.sort(key=lambda row: row["id"])
     for start_index in range(0, len(node_rows), UPSERT_BATCH_SIZE):
         node_batch = node_rows[start_index : start_index + UPSERT_BATCH_SIZE]
         # on_conflict_do_nothing intentionally preserves the FIRST run's

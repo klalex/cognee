@@ -138,6 +138,28 @@ def test_sanitize_relational_payload_decodes_bytes_and_bytearray():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["nodes", "edges"])
+async def test_ledger_locks_keys_in_global_order_across_batches(kind, monkeypatch):
+    points = [RelationalPoint(name=str(i), text="text", details={}) for i in range(5)]
+    if kind == "nodes":
+        module, upsert, items = upsert_nodes_module, upsert_nodes, points
+    else:
+        module, upsert = upsert_edges_module, upsert_edges
+        items = [(p.id, points[0].id, "related", {}) for p in points]
+    ids = {"tenant_id": uuid4(), "user_id": uuid4(), "dataset_id": uuid4(), "data_id": uuid4()}
+    monkeypatch.setattr(module, "UPSERT_BATCH_SIZE", 2)
+    monkeypatch.setattr(module, "insert", lambda model: FakeInsertStatement())
+    orders = []
+    for input_rows in (items, list(reversed(items))):
+        session = AsyncMock()
+        await upsert(input_rows, session=session, **ids)
+        batches = [call.args[0].values_arg for call in session.execute.await_args_list]
+        assert [len(batch) for batch in batches] == [2, 2, 1]
+        orders.append([row["id"] for batch in batches for row in batch])
+    assert orders[0] == orders[1] == sorted(orders[0])
+
+
+@pytest.mark.asyncio
 async def test_upsert_nodes_sanitizes_strings_before_insert():
     point = RelationalPoint(
         name="Doc\x00ument",
