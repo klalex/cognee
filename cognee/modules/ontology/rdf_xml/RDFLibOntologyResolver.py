@@ -152,20 +152,10 @@ class RDFLibOntologyResolver(BaseOntologyResolver):
                     loaded_objects = []
                     for file_obj in file_objects:
                         try:
-                            parsed_format = self._parse_file_object(file_obj, self.graph)
+                            self._parse_file_object(file_obj, self.graph)
                             loaded_objects.append(file_obj)
-                            logger.info(
-                                "Ontology loaded successfully from file object '%s' as %s",
-                                self._get_file_object_name(file_obj),
-                                parsed_format,
-                            )
-                        except Exception as e:
-                            logger.warning(
-                                "Failed to parse ontology file object '%s': %s",
-                                self._get_file_object_name(file_obj),
-                                str(e),
-                                exc_info=True,
-                            )
+                        except Exception as e:  # noqa: BLE001 - parser errors vary by RDF format
+                            logger.warning("Ontology parsing failed (%s)", type(e).__name__)
 
                     if not loaded_objects:
                         raise ValueError(
@@ -182,12 +172,8 @@ class RDFLibOntologyResolver(BaseOntologyResolver):
                         if os.path.exists(file_path):
                             parse_rdf_file(self.graph, file_path)
                             loaded_files.append(file_path)
-                            logger.info("Ontology loaded successfully from file: %s", file_path)
                         else:
-                            logger.warning(
-                                "Ontology file '%s' not found. Skipping this file.",
-                                file_path,
-                            )
+                            logger.warning("Ontology file missing, skipping it")
 
                     if not loaded_files:
                         logger.info(
@@ -213,7 +199,7 @@ class RDFLibOntologyResolver(BaseOntologyResolver):
             # failure: surface it as-is so the fix (install the extra) is visible.
             raise
         except Exception as e:
-            logger.exception("Failed to load ontology")
+            logger.error("Failed to load ontology (%s)", type(e).__name__)
             raise OntologyInitializationError(f"Failed to load ontology: {e}") from e
 
     def _apply_reasoning(self) -> None:
@@ -364,7 +350,7 @@ class RDFLibOntologyResolver(BaseOntologyResolver):
 
             return
         except Exception as e:
-            logger.error("Failed to build lookup dictionary: %s", str(e))
+            logger.error("Failed to build lookup dictionary: %s", type(e).__name__)
             raise RuntimeError("Lookup build failed") from e
 
     def refresh_lookup(self) -> None:
@@ -378,7 +364,7 @@ class RDFLibOntologyResolver(BaseOntologyResolver):
 
             return self.matching_strategy.find_match(normalized_name, possible_matches)
         except Exception as e:
-            logger.error("Error in find_closest_match: %s", str(e))
+            logger.error("Error in find_closest_match: %s", type(e).__name__)
             raise FindClosestMatchError() from e
 
     def _get_category(self, uri: URIRef) -> str:
@@ -399,15 +385,11 @@ class RDFLibOntologyResolver(BaseOntologyResolver):
         try:
             closest_match = self.find_closest_match(name=node_name, category=node_type)
             if not closest_match:
-                logger.info("No close match found for '%s' in category '%s'", node_name, node_type)
                 return [], [], None
 
             node = self.lookup[node_type].get(closest_match)
             if node is None:
-                logger.info("Node '%s' not found in lookup.", closest_match)
                 return [], [], None
-
-            logger.info("%s match was found for found for '%s' node", node, node_name)
 
             queue.append(node)
             visited.add(node)
@@ -466,5 +448,5 @@ class RDFLibOntologyResolver(BaseOntologyResolver):
 
             return rdf_nodes, edges, rdf_root
         except Exception as e:
-            logger.error("Error in get_subgraph: %s", str(e))
+            logger.error("Error in get_subgraph: %s", type(e).__name__)
             raise GetSubgraphError() from e

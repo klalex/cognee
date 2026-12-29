@@ -286,7 +286,7 @@ async def record_operation(
                     logger.debug(
                         "record_operation: skipping %s record, relational store unavailable (%s)",
                         operation_name,
-                        write_error,
+                        scrub_error_message(write_error),
                     )
                 except Exception as write_error:
                     logger.warning(
@@ -325,7 +325,7 @@ async def finish_operation(context: OperationContext, error: BaseException | Non
         logger.debug(
             "record_operation: skipping %s record, relational store unavailable (%s)",
             context.operation_name,
-            write_error,
+            scrub_error_message(write_error),
         )
     except Exception as write_error:
         logger.warning(

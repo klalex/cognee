@@ -257,14 +257,12 @@ async def handle_task(
             # BaseException, not Exception: a cancelled or closed task (CancelledError,
             # GeneratorExit) must still emit its terminal event, or its Started event
             # is a permanent silent gap in the warehouse. Re-raised below.
-            span.set_status(StatusCode.ERROR, str(error))
-            span.record_exception(error)
-
             if isinstance(error, Exception):
                 logger.exception(
                     f"{task_type} task errored: `{task_name}`\n",
                 )
             else:
+                span.set_status(StatusCode.ERROR, type(error).__name__)
                 logger.info(f"{task_type} task cancelled: `{task_name}` ({type(error).__name__})")
             # Tasks nest: this task's loop drives the tasks after it, so one failure
             # unwinds through every upstream task's handler. Only the task where it

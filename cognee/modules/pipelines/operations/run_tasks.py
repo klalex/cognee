@@ -41,6 +41,7 @@ from cognee.modules.pipelines.run_ownership import pipeline_run_ownership
 from cognee.modules.pipelines.utils import generate_pipeline_id
 from cognee.modules.users.methods import get_default_user
 from cognee.modules.users.models import User
+from cognee.shared.exception_summary import sensitive_error_summary
 from cognee.shared.logging_utils import get_logger
 from cognee.shared.utils import send_telemetry, telemetry_exception_properties, telemetry_guard
 from cognee.tasks.ingestion import resolve_data_directories
@@ -492,13 +493,19 @@ async def run_tasks(
                 first_item_error: BaseException | None = None
                 for i, result in enumerate(gathered):
                     if isinstance(result, BaseException):
-                        logger.error(f"Item {i} failed: {result}", exc_info=result)
+                        summary = sensitive_error_summary(result)
+                        logger.error(
+                            "Pipeline item %d failed run_id=%s error=%s",
+                            i,
+                            pipeline_run_id,
+                            summary or type(result).__name__,
+                        )
                         first_item_error = first_item_error or result
                         results.append(
                             {
                                 "run_info": PipelineRunErrored(
                                     pipeline_run_id=pipeline_run_id,
-                                    payload=repr(result),
+                                    payload=summary or repr(result),
                                     dataset_id=dataset.id,
                                     dataset_name=dataset.name,
                                     error_class=type(result).__name__,
@@ -611,7 +618,7 @@ async def run_tasks(
 
                 yield PipelineRunErrored(
                     pipeline_run_id=pipeline_run_id,
-                    payload=repr(root_error),
+                    payload=sensitive_error_summary(root_error) or repr(root_error),
                     dataset_id=dataset.id,
                     dataset_name=dataset.name,
                     data_ingestion_info=locals().get(

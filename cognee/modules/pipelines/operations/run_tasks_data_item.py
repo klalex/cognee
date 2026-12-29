@@ -37,6 +37,7 @@ from cognee.modules.pipelines.operations.run_tasks_with_telemetry import run_tas
 from cognee.modules.pipelines.queues.pipeline_run_info_queues import push_to_queue
 from cognee.modules.provenance.edge_evidence.persistence import flush_context_provenance
 from cognee.modules.users.models import User
+from cognee.shared.exception_summary import sensitive_error_summary
 from cognee.shared.logging_utils import get_logger
 from cognee.tasks.ingestion.carried_source import publish_carried_source
 from cognee.tasks.ingestion.save_data_item_to_storage import (
@@ -274,15 +275,18 @@ async def run_tasks_data_item_incremental(
 
     except Exception as error:
         # Temporarily swallow error and try to process rest of documents first, then re-raise error at end of data ingestion pipeline
+        summary = sensitive_error_summary(error)
         logger.error(
-            f"Exception caught while processing data: {error}.\n Data processing failed for data item: {data_item}."
+            "Pipeline item failed run_id=%s error=%s",
+            pipeline_run_id,
+            summary or type(error).__name__,
         )
         from cognee.modules.operations import scrub_error_message
 
         yield {
             "run_info": PipelineRunErrored(
                 pipeline_run_id=pipeline_run_id,
-                payload=repr(error),
+                payload=summary or repr(error),
                 dataset_id=dataset.id,
                 dataset_name=dataset.name,
                 error_class=type(error).__name__,

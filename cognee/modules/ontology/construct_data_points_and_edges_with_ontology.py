@@ -1,3 +1,4 @@
+from collections import Counter
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -87,12 +88,6 @@ def _find_ontology_match(
     # ``enterprise customer acme`` for ``EnterpriseCustomer`` and swallows the token
     # that named the individual. Every content word must survive into the match.
     if not multiword_match_is_sound(normalized_extracted_name, matched_ontology_node.name):
-        logger.debug(
-            "Rejecting unsound ontology match %r -> %r (%s)",
-            normalized_extracted_name,
-            matched_ontology_node.name,
-            node_category,
-        )
         return None
 
     return OntologyMatch(
@@ -153,6 +148,19 @@ def _find_ontology_matches_for_extracted_graphs(
                     ontology_resolver, class_key, ONTOLOGY_CLASS_CATEGORY, data_chunk
                 )
 
+    # Count distinct lookups per extraction batch without logging graph vocabulary.
+    counts = Counter(
+        (category, match is not None) for (category, _), match in ontology_match_lookup.items()
+    )
+    for category in (ONTOLOGY_CLASS_CATEGORY, ONTOLOGY_INDIVIDUAL_CATEGORY):
+        matched, unmatched = counts[category, True], counts[category, False]
+        if matched or unmatched:
+            logger.info(
+                "Ontology lookups category=%s matched=%d unmatched=%d",
+                category,
+                matched,
+                unmatched,
+            )
     return ontology_match_lookup
 
 

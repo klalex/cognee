@@ -1,5 +1,7 @@
 from contextlib import contextmanager
 
+from cognee.shared.exception_summary import sensitive_error_summary
+
 from .trace_context import (
     enable_tracing,
     disable_tracing,
@@ -113,7 +115,18 @@ def new_span(name: str):
     if is_tracing_enabled():
         tracer = get_tracer()
         if tracer is not None:
-            with tracer.start_as_current_span(name) as span:
-                yield span
+            # OTEL's default exception event includes the entire traceback and SQL.
+            with tracer.start_as_current_span(
+                name, record_exception=False, set_status_on_exception=False
+            ) as span:
+                try:
+                    yield span
+                except Exception as error:
+                    summary = sensitive_error_summary(error)
+                    if summary is None:
+                        span.record_exception(error, escaped=True)
+                        summary = f"{type(error).__name__}: {error}"
+                    span.set_status(OtelStatusCode.ERROR, summary)
+                    raise
                 return
     yield _NullSpan()

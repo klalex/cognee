@@ -110,6 +110,7 @@ class SQLAlchemyAdapter:
                 sqlite_pool_args["poolclass"] = NullPool
             self.engine = create_async_engine(
                 connection_string,
+                hide_parameters=True,
                 **(sqlite_pool_args or {"poolclass": NullPool}),
                 connect_args={"timeout": 120, **final_connect_args},
             )
@@ -146,7 +147,7 @@ class SQLAlchemyAdapter:
                 pool_args.setdefault("pool_recycle", 280)
                 pool_args.setdefault("pool_timeout", DEFAULT_POOL_TIMEOUT)
 
-            engine_kwargs = {**pool_args}
+            engine_kwargs = {**pool_args, "hide_parameters": True}
             if final_connect_args:
                 engine_kwargs["connect_args"] = final_connect_args
 
@@ -323,7 +324,7 @@ class SQLAlchemyAdapter:
                 return result.rowcount
 
         except Exception as e:
-            logger.error(f"Insert failed: {e!s}")
+            logger.error("Insert failed (%s)", type(e).__name__)
             raise  # Re-raise for error handling upstream
 
     async def get_schema_list(self) -> list[str]:
@@ -677,7 +678,7 @@ class SQLAlchemyAdapter:
                 # Add more DROP TABLE statements for other tables as needed
                 logger.debug("Database tables dropped successfully.")
             except Exception as e:
-                logger.error(f"Error dropping database tables: {e}")
+                logger.error("Error dropping database tables (%s)", type(e).__name__)
                 raise
 
     async def create_database(self, script_location: str | None = None):
@@ -778,7 +779,7 @@ class SQLAlchemyAdapter:
                     await drop_pg_schema_tables(self.engine, schema_name)
 
         except Exception as e:
-            logger.error(f"Error deleting database: {e}")
+            logger.error("Error deleting database (%s)", type(e).__name__)
             raise
 
         logger.info("Database deleted successfully.")

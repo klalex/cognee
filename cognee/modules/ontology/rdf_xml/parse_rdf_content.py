@@ -84,9 +84,9 @@ def parse_rdf_content(content: str | bytes, formats: Iterable[str]) -> tuple[Gra
             if _is_jsonld_format(rdf_format):
                 refuse_remote_jsonld_contexts(content)
             graph.parse(data=content, format=rdf_format)
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - parser errors vary by RDF format
             # Each rdflib parser raises its own exception type; a failed guess is expected.
-            logger.debug("RDF content is not %s, trying next format", rdf_format, exc_info=True)
+            logger.debug("RDF content is not %s, trying next format", rdf_format)
             parse_errors.append(f"{rdf_format}: {error}")
             continue
         return graph, rdf_format

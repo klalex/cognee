@@ -255,11 +255,7 @@ def ground_query(
             )
 
     if concepts:
-        logger.info(
-            "Ontology grounding matched %d concept(s) for query: %s",
-            len(concepts),
-            ", ".join(concept.canonical_name for concept in concepts),
-        )
+        logger.info("Ontology grounding matched %d concept(s)", len(concepts))
     return concepts
 
 

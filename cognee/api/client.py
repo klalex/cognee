@@ -3,7 +3,6 @@
 import math
 import os
 from contextlib import asynccontextmanager
-from traceback import format_exc
 
 import uvicorn
 from fastapi import FastAPI, Request, status
@@ -80,6 +79,7 @@ from cognee.modules.users.methods.get_authenticated_user import (
     _AUTH_REASON,
     REQUIRE_AUTHENTICATION,
 )
+from cognee.shared.exception_summary import sanitize_sentry_event
 from cognee.shared.logging_utils import get_logger, setup_logging
 
 # Ensure application logging is configured for container stdout/stderr
@@ -94,6 +94,9 @@ if os.getenv("ENV", "prod") == "prod" and os.getenv("SENTRY_DSN"):
             dsn=os.getenv("SENTRY_DSN"),
             traces_sample_rate=1.0,
             profiles_sample_rate=1.0,
+            include_local_variables=False,
+            max_request_body_size="never",
+            before_send=sanitize_sentry_event,
         )
     except ImportError:
         logger.warning(
@@ -411,13 +414,12 @@ async def exception_handler(request: Request, exc: CogneeApiError) -> JSONRespon
     else:
         # Log an error indicating the exception is improperly defined
         improperly_defined = True
-        logger.error("Improperly defined exception: %s", exc)
+        logger.error("Improperly defined exception: %s", type(exc).__name__)
         # Provide a default error response
         detail["message"] = "An unexpected error occurred."
         status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
 
-    # log the stack trace for easier serverside debugging
-    logger.error(format_exc())
+    logger.error("API exception %s status=%d", type(exc).__name__, status_code)
     send_api_exception_telemetry(
         request,
         exc,

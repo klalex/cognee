@@ -97,7 +97,7 @@ def align_tables_with_ontology(
     entity_types: dict[UUID, EntityType] = {}
     edge_attributes: dict[tuple[UUID, UUID, str], dict[str, Any]] = {}
     roots_by_key: dict[str, AttachedOntologyNode] = {}
-    realized: list[str] = []
+    realized_count = 0
     for table_id, table_name in table_names.items():
         class_key = lookup_words(tokens_of(table_name.rsplit(".", 1)[-1]), class_index)
         if class_key is None:
@@ -119,14 +119,13 @@ def align_tables_with_ontology(
             "owner": owner,
             "ontology_valid": True,
         }
-        realized.append(f"{table_name} -> {root.name}")
+        realized_count += 1
 
-    if realized:
+    if realized_count:
         logger.info(
-            "Ontology alignment: %d of %d table(s) realize an ontology class (%s).",
-            len(realized),
+            "Ontology alignment: %d of %d table(s) realize an ontology class.",
+            realized_count,
             len(table_names),
-            ", ".join(realized),
         )
     return list(entity_types.values()), [
         (

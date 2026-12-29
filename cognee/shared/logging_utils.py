@@ -13,6 +13,8 @@ from typing import Any
 
 import structlog
 
+from cognee.shared.exception_summary import sensitive_error_summary
+
 
 def _get_cognee_version() -> str:
     """Get version without importing cognee (avoids triggering __init__.py)."""
@@ -48,6 +50,9 @@ def configure_external_library_logging() -> None:
     # even if litellm hasn't been imported yet.
     os.environ.setdefault("LITELLM_LOG", "ERROR")
     os.environ.setdefault("LITELLM_SET_VERBOSE", "False")
+
+    # aiosqlite debug records include bound values even with hide_parameters.
+    logging.getLogger("aiosqlite").setLevel(logging.WARNING)
 
     # Suppress loggers by name (works even before litellm is imported —
     # Python's logging module pre-creates the logger objects).
@@ -145,6 +150,43 @@ STRUCTLOG_VERSION = structlog.__version__
 COGNEE_VERSION = cognee_version
 
 OS_INFO = f"{platform.system()} {platform.release()} ({platform.version()})"
+
+
+def _log_error_summary(message, args, exc_info) -> str | None:
+    """Check exceptions before formatting positional arguments or tracebacks."""
+    if exc_info is True:
+        exc_info = sys.exc_info()
+    error = exc_info[1] if isinstance(exc_info, tuple) and len(exc_info) == 3 else exc_info
+    if isinstance(error, BaseException) and (summary := sensitive_error_summary(error)):
+        return summary
+    if isinstance(args, dict):
+        args = args.values()
+    for value in (message, *(args or ())):
+        if summary := sensitive_error_summary(value):
+            return summary
+    return None
+
+
+class _SensitiveExceptionFilter(logging.Filter):
+    """Protect stdlib records, including ASGI errors outside structlog."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if summary := _log_error_summary(record.msg, record.args, record.exc_info):
+            # Logger.exception adds exc_info again after structlog processing.
+            # ProcessorFormatter still expects a dict for those records.
+            if isinstance(record.msg, dict):
+                record.msg = {
+                    "event": summary,
+                    "level": record.levelname.lower(),
+                    "logger": record.name,
+                }
+            else:
+                record.msg = summary
+            record.args = ()
+            record.exc_info = None
+            record.exc_text = None
+            record.stack_info = None
+        return True
 
 
 class PlainFileHandler(logging.handlers.RotatingFileHandler):
@@ -446,18 +488,30 @@ def setup_logging(log_level=None, name=None) -> bool:
         """Custom processor to handle uncaught exceptions."""
         event_dict = dict(event_dict)
 
-        # Check if there's an exc_info that needs to be processed
-        if event_dict.get("exc_info"):
-            # If it's already a tuple, use it directly
-            if isinstance(event_dict["exc_info"], tuple):
-                exc_type, exc_value, _tb = event_dict["exc_info"]
+        info = event_dict.get("exc_info")
+        summary = _log_error_summary(
+            event_dict.get("event"), event_dict.get("positional_args"), info
+        )
+        if not summary:
+            for key, value in event_dict.items():
+                if key in ("event", "exc_info", "logger", "level", "positional_args"):
+                    continue
+                if summary := sensitive_error_summary(value):
+                    break
+        if summary:
+            # The event, bound fields, and exception may all repeat the same row.
+            return {"event": summary, "logger": event_dict["logger"], "level": event_dict["level"]}
+        if info:
+            if isinstance(info, BaseException):
+                exc_value = info
+            elif isinstance(info, tuple):
+                exc_value = info[1]
             else:
-                exc_type, exc_value, _tb = sys.exc_info()
-
-            if exc_type and hasattr(exc_type, "__name__"):
-                event_dict["exception_type"] = exc_type.__name__
-            event_dict["exception_message"] = str(exc_value)
-            event_dict["traceback"] = True
+                exc_value = sys.exc_info()[1]
+            if exc_value is not None:
+                event_dict["exception_type"] = type(exc_value).__name__
+                event_dict["exception_message"] = str(exc_value)
+                event_dict["traceback"] = True
 
         return event_dict
 
@@ -467,10 +521,10 @@ def setup_logging(log_level=None, name=None) -> bool:
             structlog.stdlib.filter_by_level,
             structlog.stdlib.add_logger_name,
             structlog.stdlib.add_log_level,
+            exception_handler,
             structlog.stdlib.PositionalArgumentsFormatter(),
             structlog.processors.TimeStamper(fmt=get_timestamp_format(), utc=True),
             structlog.processors.StackInfoRenderer(),
-            exception_handler,  # Add our custom exception handler
             structlog.processors.UnicodeDecoder(),
             structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
         ],
@@ -488,6 +542,10 @@ def setup_logging(log_level=None, name=None) -> bool:
             sys.__excepthook__(exc_type, exc_value, tb)
             return
 
+        if summary := sensitive_error_summary(exc_value):
+            # The original hook would print the unsanitized traceback a second time.
+            print(summary, file=sys.stderr)
+            return
         try:
             logger = structlog.get_logger()
             logger.error(
@@ -549,6 +607,8 @@ def setup_logging(log_level=None, name=None) -> bool:
 
     # Use our custom handler for console output
     stream_handler = NewlineStreamHandler(sys.stderr)
+    sensitive_filter = _SensitiveExceptionFilter()
+    stream_handler.addFilter(sensitive_filter)
     stream_handler.setFormatter(console_formatter)
     stream_handler.setLevel(log_level)
 
@@ -556,6 +616,9 @@ def setup_logging(log_level=None, name=None) -> bool:
     if root_logger.hasHandlers():
         root_logger.handlers.clear()
     root_logger.addHandler(stream_handler)
+    # These loggers can have their own non-propagating handlers under Gunicorn.
+    for server_logger in ("uvicorn.error", "gunicorn.error"):
+        logging.getLogger(server_logger).addFilter(sensitive_filter)
 
     # Note: root logger needs to be set at NOTSET to allow all messages through and specific stream and file handlers
     # can define their own levels.
@@ -590,6 +653,7 @@ def setup_logging(log_level=None, name=None) -> bool:
                 backupCount=LOG_BACKUP_COUNT,
                 encoding="utf-8",
             )
+            file_handler.addFilter(sensitive_filter)
             file_handler.setLevel(log_level)
             root_logger.addHandler(file_handler)
         except Exception as e:
