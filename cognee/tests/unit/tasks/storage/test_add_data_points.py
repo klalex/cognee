@@ -4,6 +4,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from sqlalchemy.exc import DBAPIError
+from tenacity import wait_none
 
 from cognee.infrastructure.engine import DataPoint
 from cognee.modules.chunking.models.DocumentChunk import DocumentChunk
@@ -658,6 +660,49 @@ async def test_add_data_points_old_graph_uses_ledger_and_skips_attach(
     graph_engine.attach_edge_source_refs.assert_not_called()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sqlstate, failures, attempts",
+    [("40P01", 1, 2), ("40P01", 3, 3), ("23505", 1, 1)],
+)
+async def test_ledger_retries_entire_transaction_only_for_deadlocks(sqlstate, failures, attempts):
+    driver_error = Exception("sensitive graph payload")
+    driver_error.sqlstate = sqlstate
+    error = DBAPIError("INSERT", {}, driver_error)
+    sessions = [AsyncMock() for _ in range(attempts)]
+    write = adp_module._write_relational_ledger.retry_with(wait=wait_none())
+    ids = {
+        "tenant_id": uuid4(),
+        "user_id": uuid4(),
+        "dataset_id": uuid4(),
+        "data_id": uuid4(),
+        "pipeline_run_id": uuid4(),
+    }
+    with (
+        patch.object(adp_module, "get_async_session", side_effect=[_AsyncCM(s) for s in sessions]),
+        patch.object(adp_module, "upsert_nodes", new_callable=AsyncMock) as nodes,
+        patch.object(adp_module, "upsert_edges", new_callable=AsyncMock) as edges,
+        patch.object(adp_module, "logger") as log,
+    ):
+        edges.side_effect = [error] * failures + [None]
+        if failures == attempts:
+            with pytest.raises(DBAPIError) as raised:
+                await write([], [], **ids)
+            assert raised.value is error
+        else:
+            await write([], [], **ids)
+
+    for upsert in (nodes, edges):
+        assert [call.kwargs["session"] for call in upsert.await_args_list] == sessions
+    for session in sessions[:failures]:
+        session.commit.assert_not_awaited()
+    if failures < attempts:
+        sessions[-1].commit.assert_awaited_once()
+    assert log.warning.call_count == attempts - 1
+    assert log.error.call_count == int(sqlstate == "40P01" and failures == attempts)
+    assert "sensitive graph payload" not in str(log.mock_calls)
+
+
 def test_entity_description_not_in_index_fields():
     from cognee.modules.engine.models import Entity, EntityType
 
@@ -917,8 +962,12 @@ async def test_add_data_points_relational_upserts_happen_before_graph_and_vector
         call_order.index("index_nodes"),
         call_order.index("graph_add_edges"),
     )
-    assert call_order[:3] == ["upsert_nodes", "upsert_edges", "upsert_edges"]
-    assert first_graph_index >= 3
+    assert call_order[:first_graph_index] == ["upsert_nodes", "upsert_edges"]
+    mock_upsert_edges.assert_awaited_once()
+    assert [edge[2] for edge in mock_upsert_edges.await_args.args[0]] == [
+        "related_to",
+        "custom_edge",
+    ]
 
 
 # --- owner_map: a batch whose elements belong to several data items ---------
@@ -926,8 +975,6 @@ async def test_add_data_points_relational_upserts_happen_before_graph_and_vector
 
 @pytest.mark.asyncio
 @patch.object(adp_module, "get_async_session")
-@patch.object(adp_module, "upsert_edges")
-@patch.object(adp_module, "upsert_nodes")
 @patch.object(adp_module, "index_data_points")
 @patch.object(adp_module, "get_unified_engine")
 @patch.object(adp_module, "deduplicate_nodes_and_edges")
@@ -937,10 +984,13 @@ async def test_owner_map_writes_the_ledger_rows_of_each_owner(
     mock_dedup,
     mock_get_unified,
     mock_index_nodes,
-    mock_upsert_nodes,
-    mock_upsert_edges,
     mock_get_session,
 ):
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from cognee.modules.graph.models import Edge, Node
+
     dp1, dp2, dp3 = (SimplePoint(text=text) for text in ("first", "second", "third"))
     edge = (str(dp1.id), str(dp2.id), "related_to", {})
     custom_edge = (str(dp2.id), str(dp3.id), "custom_edge", {})
@@ -948,39 +998,43 @@ async def test_owner_map_writes_the_ledger_rows_of_each_owner(
     mock_dedup.side_effect = lambda n, e: (n, e)
     unified, _graph_engine, _vector_engine = _make_unified_mock()
     mock_get_unified.return_value = unified
-    mock_get_session.return_value = _AsyncCM(AsyncMock())
     ctx = _provenance_ctx()
     first, second = uuid4(), uuid4()
 
-    await add_data_points(
-        [dp1, dp2, dp3],
-        custom_edges=[custom_edge],
-        ctx=ctx,
-        owner_map={
-            str(dp1.id): [first],
-            str(dp2.id): [first, second],
-            (str(dp1.id), str(dp2.id), "related_to"): [first, second],
-            (str(dp2.id), str(dp3.id), "custom_edge"): [second],
-        },
-    )
+    engine = create_async_engine("sqlite+aiosqlite://")
+    sessions = async_sessionmaker(engine)
+    mock_get_session.side_effect = sessions
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Node.__table__.create)
+            await connection.run_sync(Edge.__table__.create)
+        await add_data_points(
+            [dp1, dp2, dp3],
+            custom_edges=[custom_edge],
+            ctx=ctx,
+            owner_map={
+                str(dp1.id): [first],
+                str(dp2.id): [first, second],
+                (str(dp1.id), str(dp2.id), "related_to"): [first, second],
+                (str(dp2.id), str(dp3.id), "custom_edge"): [second],
+            },
+        )
 
-    # A node has one ledger row per owner; a node the map does not name
-    # belongs to the pipeline's data item.
-    nodes_by_owner = {
-        call.kwargs["data_id"]: [node.id for node in call.args[0]]
-        for call in mock_upsert_nodes.await_args_list
-    }
-    assert nodes_by_owner == {
-        first: [dp1.id, dp2.id],
-        second: [dp2.id],
-        ctx.data_item.id: [dp3.id],
-    }
-    # An edge row holds one owner: its first.
-    edges_by_owner = {
-        call.kwargs["data_id"]: [edge[2] for edge in call.args[0]]
-        for call in mock_upsert_edges.await_args_list
-    }
-    assert edges_by_owner == {first: ["related_to"], second: ["custom_edge"]}
+        async with sessions() as session:
+            nodes = (await session.scalars(select(Node))).all()
+            edges = (await session.scalars(select(Edge))).all()
+        assert {(node.slug, node.data_id) for node in nodes} == {
+            (dp1.id, first),
+            (dp2.id, first),
+            (dp2.id, second),
+            (dp3.id, ctx.data_item.id),
+        }
+        assert {(edge.relationship_name, edge.data_id) for edge in edges} == {
+            ("related_to", first),
+            ("custom_edge", second),
+        }
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

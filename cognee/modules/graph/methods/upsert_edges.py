@@ -26,6 +26,7 @@ async def upsert_edges(
     dataset_id: UUID,
     session: AsyncSession,
     pipeline_run_id: UUID | None = None,
+    owner_map: dict | None = None,
 ):
     """
     Adds edges to the edges table.
@@ -55,6 +56,8 @@ async def upsert_edges(
             sanitize_relational_payload(edge[2]) if edge[2] == "contains" else sanitized_edge_text
         )
 
+        # Edge IDs are shared across owners. Keep the first owner's attribution.
+        owners = owner_map.get((str(edge[0]), str(edge[1]), str(edge[2]))) if owner_map else None
         edges_to_add.append(
             {
                 "id": uuid5(
@@ -68,7 +71,7 @@ async def upsert_edges(
                 ),
                 "slug": generate_edge_id(sanitized_edge_text),
                 "user_id": user_id,
-                "data_id": data_id,
+                "data_id": owners[0] if owners else data_id,
                 "dataset_id": dataset_id,
                 "pipeline_run_id": pipeline_run_id,
                 "source_node_id": source_node_id,
@@ -82,6 +85,9 @@ async def upsert_edges(
     if not edges_to_add:
         return
 
+    # Concurrent documents can share edge IDs. Order the whole transaction
+    # before batching so they acquire conflicting keys in the same order.
+    edges_to_add.sort(key=lambda row: row["id"])
     for start_index in range(0, len(edges_to_add), UPSERT_BATCH_SIZE):
         edge_batch = edges_to_add[start_index : start_index + UPSERT_BATCH_SIZE]
         # on_conflict_do_nothing intentionally preserves the FIRST run's

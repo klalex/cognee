@@ -24,6 +24,7 @@ async def upsert_nodes(
     data_id: UUID,
     session: AsyncSession,
     pipeline_run_id: UUID | None = None,
+    owner_map: dict | None = None,
 ):
     """
     Adds nodes to the nodes table.
@@ -35,15 +36,17 @@ async def upsert_nodes(
     if not nodes:
         return
 
+    # Expand shared nodes before sorting so owners cannot change the lock order.
+    owners = owner_map or {}
     node_rows = [
         {
             "id": uuid5(
                 NAMESPACE_OID,
-                str(tenant_id) + str(user_id) + str(dataset_id) + str(data_id) + str(node.id),
+                str(tenant_id) + str(user_id) + str(dataset_id) + str(owner_id) + str(node.id),
             ),
             "slug": node.id,
             "user_id": user_id,
-            "data_id": data_id,
+            "data_id": owner_id,
             "dataset_id": dataset_id,
             "pipeline_run_id": pipeline_run_id,
             "type": sanitize_relational_payload(node.type),
@@ -56,8 +59,11 @@ async def upsert_nodes(
             "attributes": sanitize_relational_payload(jsonable_encoder(node)),
         }
         for node in nodes
+        for owner_id in owners.get(str(node.id)) or (data_id,)
     ]
 
+    # Use the stored primary key, which differs from the source node ID.
+    node_rows.sort(key=lambda row: row["id"])
     for start_index in range(0, len(node_rows), UPSERT_BATCH_SIZE):
         node_batch = node_rows[start_index : start_index + UPSERT_BATCH_SIZE]
         # on_conflict_do_nothing intentionally preserves the FIRST run's

@@ -1,7 +1,17 @@
 import asyncio
 import warnings
 from typing import TYPE_CHECKING, Optional
+from uuid import UUID
 
+from tenacity import (
+    RetryCallState,
+    retry,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_random_exponential,
+)
+
+from cognee.infrastructure.databases.postgres.deadlock import is_deadlock
 from cognee.infrastructure.databases.provenance import (
     EdgeIdentity,
     data_item_id,
@@ -43,6 +53,49 @@ logger = get_logger("add_data_points")
 # nodes it already embedded (SDK-397), so the final write of the same chunks
 # upserts their graph rows but does not embed their text a second time.
 SEARCH_INDEXED_IDS = "search_indexed_ids"
+_LEDGER_ATTEMPTS = 3
+
+
+def _log_ledger_deadlock(state: RetryCallState) -> None:
+    # Database exceptions include bound graph data. Log only the retry outcome.
+    if state.attempt_number == _LEDGER_ATTEMPTS:
+        logger.error("cognee_ledger_deadlock_exhausted attempts=%d", state.attempt_number)
+    else:
+        logger.warning("cognee_ledger_deadlock_retry attempt=%d", state.attempt_number)
+
+
+@retry(
+    retry=retry_if_exception(is_deadlock),
+    stop=stop_after_attempt(_LEDGER_ATTEMPTS),
+    wait=wait_random_exponential(multiplier=0.1, max=1),
+    after=_log_ledger_deadlock,
+    reraise=True,
+)
+async def _write_relational_ledger(
+    nodes: list[DataPoint],
+    edges: list,
+    *,
+    tenant_id: UUID,
+    user_id: UUID,
+    dataset_id: UUID,
+    data_id: UUID,
+    pipeline_run_id: UUID | None,
+    owner_map: dict | None = None,
+) -> None:
+    """Retry the entire aborted transaction in a fresh session before any graph writes."""
+    async with get_async_session() as session:
+        ownership = {
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+            "dataset_id": dataset_id,
+            "data_id": data_id,
+            "owner_map": owner_map,
+            "pipeline_run_id": pipeline_run_id,
+            "session": session,
+        }
+        await upsert_nodes(nodes, **ownership)
+        await upsert_edges(edges, **ownership)
+        await session.commit()
 
 
 def _group_by_all_keys(owner_map: dict) -> dict:
@@ -70,25 +123,6 @@ def _group_by_extra_keys(owner_map: dict) -> dict:
         extra = tuple(owners[1:])
         if extra:
             groups.setdefault(extra, []).append(artifact)
-    return groups
-
-
-def _edge_identity(edge) -> tuple[str, str, str]:
-    return (str(edge[0]), str(edge[1]), str(edge[2]))
-
-
-def _ledger_groups(elements: list, identity, owner_map: dict | None, data_id, every_owner: bool):
-    """Elements per owning data id, for the rollback ledger.
-
-    An element ``owner_map`` does not name belongs to ``data_id``. A node has
-    one ledger row per owner (``every_owner``); an edge row holds a single
-    owner, so an edge goes to its first.
-    """
-    groups: dict = {}
-    for element in elements:
-        element_owners = (owner_map or {}).get(identity(element)) or [data_id]
-        for owner in element_owners if every_owner else element_owners[:1]:
-            groups.setdefault(owner, []).append(element)
     return groups
 
 
@@ -236,30 +270,18 @@ async def add_data_points(
         stores_provenance = await mark_graph_provenance_if_empty(graph_engine)
 
         if not stores_provenance:
-            # Single session for all upserts: one transaction, one commit. The
-            # rollback ledger is written BEFORE the graph/vector writes so a
-            # failed write can always be swept by the rollback handler.
-            async with get_async_session() as session:
-                ledger = {
-                    "tenant_id": user.tenant_id,
-                    "user_id": user.id,
-                    "dataset_id": dataset.id,
-                    "session": session,
-                    "pipeline_run_id": pipeline_run_id,
-                }
-                node_groups = _ledger_groups(
-                    nodes, lambda node: str(node.id), owner_map, data_id, every_owner=True
-                )
-                for owner_id, owned_nodes in node_groups.items():
-                    await upsert_nodes(owned_nodes, data_id=owner_id, **ledger)
-                # The data point edges first, then the custom ones.
-                for edge_list in (edges, custom_edges):
-                    edge_groups = _ledger_groups(
-                        edge_list or [], _edge_identity, owner_map, data_id, every_owner=False
-                    )
-                    for owner_id, owned_edges in edge_groups.items():
-                        await upsert_edges(owned_edges, data_id=owner_id, **ledger)
-                await session.commit()
+            # One sorted ledger write across both edge sources. Graph writes
+            # below still use their original, separate edge lists.
+            await _write_relational_ledger(
+                nodes,
+                edges + custom_edges if custom_edges else edges,
+                tenant_id=user.tenant_id,
+                user_id=user.id,
+                dataset_id=dataset.id,
+                data_id=data_id,
+                pipeline_run_id=pipeline_run_id,
+                owner_map=owner_map,
+            )
 
     # Graph provenance is folded INTO the graph write so a node/edge is
     # created and stamped in one atomic statement (no write-then-attach window,
